@@ -1,7 +1,5 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -10,7 +8,10 @@ use crate::capture::{RgbaImage, save_png};
 use crate::error::{Result, WinCtlError};
 use crate::input::parse_key_chord;
 use crate::protocol::Rect;
-use crate::registry::{EntryKind, load_registry};
+use crate::registry::{
+    HandlerAttempt, dispatch_handler_chain, handler_status, resolve_handler_chain,
+    set_active_handler,
+};
 use crate::win32::{hwnd_from_u64, init_dpi_awareness, inspect_window};
 
 /* ---------- C11 overlay_native.c FFI ---------- */
@@ -126,6 +127,11 @@ extern "C" {
         action_cb: Option<RawHotkeyCb>,
         action_ud: *mut c_void,
     ) -> i32;
+
+    fn winctl_indicator_set_handler_hooks(
+        query_cb: Option<extern "C" fn(*mut c_char, i32)>,
+        select_cb: Option<extern "C" fn(*const c_char)>,
+    );
 }
 
 fn cbuf(buf: &[c_char]) -> String {
@@ -145,7 +151,11 @@ pub struct PromptResult {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub attachment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub handler_used: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub handler_output: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub handler_attempts: Vec<HandlerAttempt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,61 +220,113 @@ pub fn show_hud(title: &str, text: &str, ttl_ms: u32, x: i32, y: i32) -> Result<
     })
 }
 
-fn dispatch_prompt_handler(handler_name: &str, payload: &PromptResult, show_brief_hud: bool) -> Result<String> {
-    let doc = load_registry()?;
-    let entry = doc
-        .entries
-        .get(handler_name)
-        .ok_or_else(|| WinCtlError::not_found(format!("registered handler '{handler_name}' not found")))?;
-    if !entry.enabled {
-        return Err(WinCtlError::invalid(format!("handler '{handler_name}' is disabled")));
+extern "C" fn indicator_query_handlers(out_buf: *mut c_char, out_cap: i32) {
+    if out_buf.is_null() || out_cap <= 2 {
+        return;
     }
-    let program = entry
-        .command
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| WinCtlError::invalid(format!("handler '{handler_name}' has no command")))?;
-
-    let mut cmd = Command::new(program);
-    cmd.args(&entry.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(ref cwd) = entry.cwd {
-        cmd.current_dir(cwd);
-    }
-    let proxy_name = entry.proxy_ref.as_deref().or(doc.default_proxy.as_deref());
-    if let Some(pn) = proxy_name {
-        if let Some(proxy) = doc.entries.get(pn) {
-            if proxy.enabled && proxy.kind == EntryKind::Proxy {
-                if let Some(ref url) = proxy.url {
-                    cmd.env("HTTP_PROXY", url);
-                    cmd.env("HTTPS_PROXY", url);
-                }
+    // Format: "<active_or_auto_or_none>\n<handler1>\n<handler2>\n..."
+    let text = match handler_status() {
+        Ok(st) => {
+            let active = st.active_handler.unwrap_or_else(|| "auto".to_string());
+            let mut s = active;
+            for h in st.available_handlers {
+                s.push('\n');
+                s.push_str(&h);
             }
+            s
+        }
+        Err(_) => "auto".to_string(),
+    };
+    let bytes = text.as_bytes();
+    let max_copy = (out_cap as usize).saturating_sub(1).min(bytes.len());
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, max_copy);
+        *out_buf.add(max_copy) = 0;
+    }
+}
+
+extern "C" fn indicator_select_handler(name_utf8: *const c_char) {
+    if name_utf8.is_null() {
+        return;
+    }
+    let name = unsafe { CStr::from_ptr(name_utf8).to_string_lossy().to_string() };
+    let target = match name.as_str() {
+        "" | "auto" => None,
+        other => Some(other),
+    };
+    if let Ok(st) = set_active_handler(target) {
+        let label = st.active_handler.as_deref().unwrap_or("auto");
+        let chain_desc = if st.resolved_chain.is_empty() {
+            "none (local only)".to_string()
+        } else {
+            st.resolved_chain.join(" -> ")
+        };
+        let _ = show_hud(
+            "winctl · handler switched",
+            &format!("Active: {label}\nChain: {chain_desc}"),
+            2400,
+            -1,
+            -1,
+        );
+    }
+}
+
+pub fn install_indicator_handler_hooks() {
+    unsafe {
+        winctl_indicator_set_handler_hooks(
+            Some(indicator_query_handlers),
+            Some(indicator_select_handler),
+        );
+    }
+}
+
+fn dispatch_prompt_handler(
+    explicit_handler: Option<&str>,
+    payload: &mut PromptResult,
+    show_brief_hud: bool,
+) -> Result<()> {
+    let json_in = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+    let disp = dispatch_handler_chain(
+        explicit_handler,
+        &payload.text,
+        payload.attachment.as_deref(),
+        &payload.prev_title,
+        &payload.prev_exe,
+        &json_in,
+    )?;
+
+    payload.handler_used = disp.used_handler.clone();
+    payload.handler_attempts = disp.attempts.clone();
+
+    if let Some(ref used) = disp.used_handler {
+        payload.handler_output = Some(disp.output.clone());
+        if show_brief_hud && !disp.output.is_empty() {
+            let title = if disp.failover {
+                format!("winctl · {used} (failover)")
+            } else {
+                format!("winctl · {used}")
+            };
+            let _ = show_hud(&title, &disp.output, 6500, -1, -1);
+        }
+    } else if !disp.attempts.is_empty() {
+        let summary = disp
+            .attempts
+            .iter()
+            .map(|a| {
+                format!(
+                    "{}: {}",
+                    a.name,
+                    a.error.as_deref().unwrap_or("failed")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        payload.handler_output = Some(summary.clone());
+        if show_brief_hud {
+            let _ = show_hud("winctl · all handlers failed", &summary, 5500, -1, -1);
         }
     }
-    for (k, v) in &entry.env {
-        cmd.env(k, v);
-    }
-
-    let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let json_in = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
-        let _ = writeln!(stdin, "{json_in}");
-    }
-    let out = child.wait_with_output()?;
-    let reply = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let display = if reply.is_empty() {
-        String::from_utf8_lossy(&out.stderr).trim().to_string()
-    } else {
-        reply
-    };
-
-    if show_brief_hud && !display.is_empty() {
-        let _ = show_hud(&format!("winctl · {handler_name}"), &display, 6000, -1, -1);
-    }
-    Ok(display)
+    Ok(())
 }
 
 pub fn run_prompt(
@@ -277,7 +339,15 @@ pub fn run_prompt(
     brief_hud: bool,
 ) -> Result<PromptResult> {
     init_dpi_awareness();
-    let hdr_c = CString::new(header.replace('\0', " ")).unwrap_or_default();
+    // Show dynamic active/fallback handler right inside the prompt bar title
+    let resolved_chain = resolve_handler_chain(handler).unwrap_or_default();
+    let dyn_header = if resolved_chain.is_empty() {
+        format!("{header}  [local]")
+    } else {
+        format!("{header}  [{}]", resolved_chain.join(" -> "))
+    };
+
+    let hdr_c = CString::new(dyn_header.replace('\0', " ")).unwrap_or_default();
     let init_c = CString::new(initial.replace('\0', " ")).unwrap_or_default();
     let mut raw: RawPromptResult = unsafe { std::mem::zeroed() };
     let ok = unsafe {
@@ -309,14 +379,13 @@ pub fn run_prompt(
         prev_title,
         cursor: (raw.cursor_x, raw.cursor_y),
         attachment,
+        handler_used: None,
         handler_output: None,
+        handler_attempts: Vec::new(),
     };
 
     if result.submitted {
-        if let Some(h) = handler {
-            let reply = dispatch_prompt_handler(h, &result, brief_hud)?;
-            result.handler_output = Some(reply);
-        }
+        dispatch_prompt_handler(handler, &mut result, brief_hud)?;
     }
     Ok(result)
 }
@@ -494,6 +563,7 @@ pub fn run_indicator(
     duration_ms: u32,
 ) -> Result<()> {
     init_dpi_awareness();
+    install_indicator_handler_hooks();
     let style_id = parse_indicator_style(style)?;
     let lbl = CString::new(label.replace('\0', " ")).unwrap_or_default();
     let ok = unsafe { winctl_indicator_run(style_id, lbl.as_ptr(), x, y, duration_ms) };
@@ -516,6 +586,7 @@ where
     F: FnMut(i32) + Send + 'static,
 {
     init_dpi_awareness();
+    install_indicator_handler_hooks();
     let style_id = parse_indicator_style(style)?;
     let lbl = CString::new(label.replace('\0', " ")).unwrap_or_default();
     let st = Box::into_raw(Box::new(HotkeyCbState {

@@ -19,6 +19,7 @@ use winctl_core::hardware::{
     WifiNetwork,
 };
 use winctl_core::logging::{init_tracing, read_tail};
+use winctl_core::model3d::run_model3d_indicator;
 use winctl_core::overlay::{
     HotkeyHandle, HudResult, PickResult, PromptResult, SketchResult, SnipResult, parse_hotkey_spec,
     run_indicator, run_indicator_with_tray,
@@ -470,10 +471,20 @@ enum Cmd {
         #[arg(long, default_value_t = 0, help = "Exit after N ms (0 = run until Ctrl+C)")]
         duration_ms: u64,
     },
-    /// Show live animated transparent background indicator (mambo, crab, orb, code; double-click cycles, right-click closes)
+    /// Show live animated transparent background indicator (mambo, crab, orb, code, or any 3D .fbx/.glb/.vrm via --model)
     Indicator {
         #[arg(long, default_value = "mambo", help = "mambo, crab, orb, or code")]
         style: String,
+        #[arg(long, help = "Path to real 3D model (.fbx, .glb, .gltf, .vrm)")]
+        model: Option<String>,
+        #[arg(long, default_value_t = 240, help = "3D canvas width in px")]
+        width: i32,
+        #[arg(long, default_value_t = 320, help = "3D canvas height in px")]
+        height: i32,
+        #[arg(long, help = "Frame upper body / head close-up for 3D models")]
+        bust: bool,
+        #[arg(long, help = "Super-deformed Chibi 3D proportions")]
+        chibi: bool,
         #[arg(long, default_value = "")]
         label: String,
         #[arg(long, allow_hyphen_values = true, default_value_t = -1)]
@@ -483,15 +494,25 @@ enum Cmd {
         #[arg(long, default_value_t = 0, help = "Auto-close after N ms (0 = until right-clicked)")]
         duration_ms: u32,
     },
-    /// Run live background mode: animated transparent indicator + global hotkeys (prompt/sketch/snip/pick)
+    /// Run live background mode: animated transparent indicator (or 3D --model) + system tray + global hotkeys
     Live {
         #[arg(long, default_value = "mambo", help = "Indicator style: mambo, crab, orb, or code")]
         style: String,
+        #[arg(long, help = "Path to real 3D model (.fbx, .glb, .gltf, .vrm)")]
+        model: Option<String>,
+        #[arg(long, default_value_t = 240)]
+        width: i32,
+        #[arg(long, default_value_t = 320)]
+        height: i32,
+        #[arg(long, help = "Frame upper body / head close-up for 3D models")]
+        bust: bool,
+        #[arg(long, help = "Super-deformed Chibi 3D proportions")]
+        chibi: bool,
         #[arg(long, default_value = "")]
         label: String,
         #[arg(long, help = "Registered handler from registry.json for prompt/sketch")]
         handler: Option<String>,
-        #[arg(long, help = "Show brief-answer HUD for handler replies")]
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set, help = "Show brief-answer HUD for handler replies")]
         hud: bool,
     },
 }
@@ -683,6 +704,15 @@ enum RegistryCmd {
     Rm { name: String },
     /// Set or clear default proxy name
     DefaultProxy { name: Option<String> },
+    /// Show active dynamic prompt handler and failover chain
+    HandlerStatus,
+    /// Switch active prompt handler dynamically (registered name, 'auto', or 'none')
+    HandlerSet { name: Option<String> },
+    /// Set ordered prompt handler failover chain (comma-separated or positional; empty to clear)
+    HandlerFallback {
+        #[arg(value_delimiter = ',')]
+        chain: Vec<String>,
+    },
     /// Export registry to stdout or file (secrets redacted by default)
     Export {
         #[arg(short, long)]
@@ -1527,24 +1557,83 @@ fn run(cli: Cli, pipe: &str) -> Result<(), WinCtlError> {
         } => handle_hotkey(&cli, pipe, binds, handler.as_deref(), *hud, *duration_ms),
         Cmd::Indicator {
             style,
+            model,
+            width,
+            height,
+            bust,
+            chibi,
             label,
             x,
             y,
             duration_ms,
-        } => run_indicator(style, label, *x, *y, *duration_ms),
+        } => {
+            if let Some(m) = model {
+                let form = if *chibi {
+                    winctl_core::model3d::FormMode::Chibi
+                } else if *bust {
+                    winctl_core::model3d::FormMode::Bust
+                } else {
+                    winctl_core::model3d::FormMode::Full
+                };
+                run_model3d_indicator(
+                    std::path::Path::new(m),
+                    *width,
+                    *height,
+                    form,
+                    label,
+                    *x,
+                    *y,
+                    *duration_ms,
+                    true,
+                    |_| {},
+                )
+            } else {
+                run_indicator(style, label, *x, *y, *duration_ms)
+            }
+        }
         Cmd::Live {
             style,
+            model,
+            width,
+            height,
+            bust,
+            chibi,
             label,
             handler,
             hud,
-        } => handle_live(&cli, pipe, style, label, handler.as_deref(), *hud),
+        } => {
+            let form = if *chibi {
+                winctl_core::model3d::FormMode::Chibi
+            } else if *bust {
+                winctl_core::model3d::FormMode::Bust
+            } else {
+                winctl_core::model3d::FormMode::Full
+            };
+            handle_live(
+                &cli,
+                pipe,
+                style,
+                model.as_deref(),
+                *width,
+                *height,
+                form,
+                label,
+                handler.as_deref(),
+                *hud,
+            )
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_live(
     cli: &Cli,
     pipe: &str,
     style: &str,
+    model: Option<&str>,
+    width: i32,
+    height: i32,
+    form: winctl_core::model3d::FormMode,
     label: &str,
     handler: Option<&str>,
     hud: bool,
@@ -1560,10 +1649,30 @@ fn handle_live(
 
     let st_s = style.to_string();
     let lb_s = label.to_string();
+    let model_owned = model.map(String::from);
     let ind_thread = std::thread::spawn(move || {
-        let _ = run_indicator_with_tray(&st_s, &lb_s, -1, -1, 0, true, move |action_id| {
-            let _ = tx_tray.send(action_id);
-        });
+        if let Some(mp) = model_owned {
+            if let Err(e) = run_model3d_indicator(
+                std::path::Path::new(&mp),
+                width,
+                height,
+                form,
+                &lb_s,
+                -1,
+                -1,
+                0,
+                true,
+                move |action_id| {
+                    let _ = tx_tray.send(action_id);
+                },
+            ) {
+                eprintln!("3d model load error: {e}");
+            }
+        } else {
+            let _ = run_indicator_with_tray(&st_s, &lb_s, -1, -1, 0, true, move |action_id| {
+                let _ = tx_tray.send(action_id);
+            });
+        }
     });
 
     let mut specs = Vec::new();
@@ -2195,6 +2304,57 @@ fn handle_registry(cli: &Cli, pipe: &str, action: &RegistryCmd) -> Result<(), Wi
                 println!("{}", serde_json::to_string(&val).unwrap());
             } else {
                 println!("default_proxy={:?}", val["default_proxy"]);
+            }
+            Ok(())
+        }
+        RegistryCmd::HandlerStatus => {
+            let st: winctl_core::registry::HandlerStatus =
+                unwrap_data(exec_req(cli, pipe, Request::RegistryHandlerStatus)?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&st).unwrap());
+            } else {
+                println!(
+                    "active={}  chain=[{}]  available=[{}]",
+                    st.active_handler.as_deref().unwrap_or("auto"),
+                    st.resolved_chain.join(" -> "),
+                    st.available_handlers.join(", ")
+                );
+            }
+            Ok(())
+        }
+        RegistryCmd::HandlerSet { name } => {
+            let st: winctl_core::registry::HandlerStatus = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::RegistryHandlerSet { name: name.clone() },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&st).unwrap());
+            } else {
+                println!(
+                    "active={}  chain=[{}]",
+                    st.active_handler.as_deref().unwrap_or("auto"),
+                    st.resolved_chain.join(" -> ")
+                );
+            }
+            Ok(())
+        }
+        RegistryCmd::HandlerFallback { chain } => {
+            let st: winctl_core::registry::HandlerStatus = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::RegistryHandlerFallback {
+                    chain: chain.clone(),
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&st).unwrap());
+            } else {
+                println!(
+                    "fallback=[{}]  resolved=[{}]",
+                    st.fallback_chain.join(" -> "),
+                    st.resolved_chain.join(" -> ")
+                );
             }
             Ok(())
         }

@@ -110,8 +110,11 @@ winctl sketch -o sketch.png --handler my-tool --hud   # Shift=box, Alt=arrow, 1-
 winctl snip -o region.png --prompt
 winctl pick                                         # eyedropper: #RRGGBB + coords + window
 winctl hud --title "Result" --text "Done in 4ms" --ttl-ms 4000
-winctl indicator --style mambo                      # mambo | crab | orb | code (double-click cycles, drag moves, right-click exits)
-winctl live --style mambo                           # indicator + global hotkeys (Alt+Shift+Space/S/X/C)
+winctl indicator --style mambo                      # mambo | crab | orb | code
+winctl live --model path\to\model.fbx --chibi       # native 3D FBX/glTF/VRM (full, --chibi, --bust) + tray + hotkeys
+winctl registry handler-fallback primary,backup     # dynamic ordered failover chain (zero hardcoding)
+winctl registry handler-set auto                    # switch live: <name> | auto | none (also via tray menu)
+winctl registry handler-status
 winctl hotkey --bind "alt+shift+space=prompt" --bind "alt+shift+s=sketch" --bind "alt+shift+x=snip" --bind "alt+shift+c=pick"
 ```
 

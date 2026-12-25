@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <commdlg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,13 @@
 #define IDM_STYLE_ORB       1102
 #define IDM_STYLE_CODE      1103
 #define IDM_TOGGLE_VISIBLE  1110
+#define IDM_SPIN_SWAY       1120
+#define IDM_SPIN_TURN       1121
+#define IDM_SPIN_FRONT      1122
+#define IDM_FORM_FULL       1130
+#define IDM_FORM_CHIBI      1131
+#define IDM_FORM_BUST       1132
+#define IDM_MODEL_LOAD      1135
 
 #define IDM_SET_CONFIG_DIR  1201
 #define IDM_SET_LOGS        1202
@@ -35,7 +43,41 @@
 #define IDM_SET_ETHERNET    1206
 #define IDM_EXIT            1299
 
+#define IDM_HND_AUTO        1400
+#define IDM_HND_NONE        1401
+#define IDM_HND_FIRST       1410
+#define IDM_HND_MAX         32
+
 typedef void (*winctl_ind_action_cb)(int32_t action_id, void* user_data);
+typedef void (*winctl_ind_query_handlers_cb)(char* out_buf, int32_t out_cap);
+typedef void (*winctl_ind_select_handler_cb)(const char* name_utf8);
+typedef void (*winctl_ind_model_cb)(int32_t form_mode, const char* path_utf8, void* user_data);
+
+static winctl_ind_query_handlers_cb  g_query_handlers_cb  = NULL;
+static winctl_ind_select_handler_cb  g_select_handler_cb  = NULL;
+static winctl_ind_model_cb           g_model_cb           = NULL;
+static void*                         g_model_ud           = NULL;
+
+void winctl_indicator_set_handler_hooks(
+    winctl_ind_query_handlers_cb query_cb,
+    winctl_ind_select_handler_cb select_cb
+) {
+    g_query_handlers_cb = query_cb;
+    g_select_handler_cb = select_cb;
+}
+
+void winctl_indicator_set_model_hook(winctl_ind_model_cb cb, void* user_data) {
+    g_model_cb = cb;
+    g_model_ud = user_data;
+}
+typedef void (*winctl_ind_render_cb)(
+    uint32_t* bgra_px,
+    int32_t w,
+    int32_t h,
+    int32_t tick,
+    int32_t spin_mode,
+    void* user_data
+);
 
 /* Premultiplied BGRA */
 static inline uint32_t pm(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
@@ -460,6 +502,8 @@ typedef struct ind_state {
     int                   tick;
     int                   x, y;
     int                   dragging;
+    int                   drag_moved;
+    POINT                 drag_start;
     POINT                 drag_off;
     char                  label[32];
     HDC                   mem_dc;
@@ -469,6 +513,12 @@ typedef struct ind_state {
     HFONT                 font_pill;
     HICON                 tray_icon;
     NOTIFYICONDATAW       nid;
+    int32_t               win_w;
+    int32_t               win_h;
+    int32_t               spin_mode;
+    int32_t               form_mode;
+    winctl_ind_render_cb  render_cb;
+    void*                 render_ud;
     winctl_ind_action_cb  action_cb;
     void*                 action_ud;
 } ind_state_t;
@@ -492,7 +542,9 @@ static void update_tray_icon(HWND hwnd, ind_state_t* st, DWORD msg) {
     st->nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     st->nid.uCallbackMessage = WM_WINCTL_TRAY;
     st->nid.hIcon = st->tray_icon;
-    wcsncpy_s(st->nid.szTip, 128, style_tip_name(st->style), _TRUNCATE);
+    wcsncpy_s(st->nid.szTip, 128,
+              st->render_cb ? L"winctl live (3D Mambo)" : style_tip_name(st->style),
+              _TRUNCATE);
     Shell_NotifyIconW(msg, &st->nid);
     if (old) DestroyIcon(old);
 }
@@ -528,18 +580,24 @@ static void open_config_folder(int open_logs) {
 
 static void ind_redraw(HWND hwnd, ind_state_t* st) {
     if (!st || !st->px || !st->visible) return;
-    memset(st->px, 0, (size_t)IND_W * (size_t)IND_H * 4);
-    switch (st->style % 4) {
-        case 0: render_mambo(st->mem_dc, st->font_pill, st->px, st->tick, st->label); break;
-        case 1: render_crab(st->mem_dc, st->font_pill, st->px, st->tick, st->label); break;
-        case 2: render_orb(st->mem_dc, st->font_pill, st->px, st->tick, st->label); break;
-        default: render_code(st->mem_dc, st->font_pill, st->px, st->tick, st->label); break;
+    int w = st->win_w > 0 ? st->win_w : IND_W;
+    int h = st->win_h > 0 ? st->win_h : IND_H;
+    memset(st->px, 0, (size_t)w * (size_t)h * 4);
+    if (st->render_cb) {
+        st->render_cb(st->px, w, h, st->tick, st->spin_mode, st->render_ud);
+    } else {
+        switch (st->style % 4) {
+            case 0: render_mambo(st->mem_dc, st->font_pill, st->px, st->tick, st->label); break;
+            case 1: render_crab(st->mem_dc, st->font_pill, st->px, st->tick, st->label); break;
+            case 2: render_orb(st->mem_dc, st->font_pill, st->px, st->tick, st->label); break;
+            default: render_code(st->mem_dc, st->font_pill, st->px, st->tick, st->label); break;
+        }
     }
 
     HDC screen = GetDC(NULL);
     POINT dst = { st->x, st->y };
     POINT src = { 0, 0 };
-    SIZE sz = { IND_W, IND_H };
+    SIZE sz = { w, h };
     BLENDFUNCTION bf;
     bf.BlendOp = AC_SRC_OVER;
     bf.BlendFlags = 0;
@@ -552,6 +610,7 @@ static void ind_redraw(HWND hwnd, ind_state_t* st) {
 static void show_settings_menu(HWND hwnd, ind_state_t* st) {
     HMENU menu = CreatePopupMenu();
     HMENU style_sub = CreatePopupMenu();
+    HMENU handler_sub = CreatePopupMenu();
     HMENU set_sub = CreatePopupMenu();
 
     AppendMenuW(menu, MF_STRING, IDM_ACT_PROMPT, L"Anywhere Prompt\tAlt+Shift+Space");
@@ -561,11 +620,69 @@ static void show_settings_menu(HWND hwnd, ind_state_t* st) {
     AppendMenuW(menu, MF_STRING, IDM_ACT_STATUS_HUD, L"Show System Status HUD");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
 
-    AppendMenuW(style_sub, MF_STRING | ((st->style % 4 == 0) ? MF_CHECKED : 0), IDM_STYLE_MAMBO, L"Mambo (Matikanetannhauser)");
-    AppendMenuW(style_sub, MF_STRING | ((st->style % 4 == 1) ? MF_CHECKED : 0), IDM_STYLE_CRAB,  L"Crab");
-    AppendMenuW(style_sub, MF_STRING | ((st->style % 4 == 2) ? MF_CHECKED : 0), IDM_STYLE_ORB,   L"Orb (Cortana)");
-    AppendMenuW(style_sub, MF_STRING | ((st->style % 4 == 3) ? MF_CHECKED : 0), IDM_STYLE_CODE,  L"Code </>");
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)style_sub, L"Indicator Style");
+    /* Dynamic Prompt Handler submenu (populated live from registry.json) */
+    char hbuf[2048];
+    char hnames[IDM_HND_MAX][64];
+    int  hcount = 0;
+    char hactive[64];
+    strcpy_s(hactive, sizeof(hactive), "auto");
+    hbuf[0] = '\0';
+    if (g_query_handlers_cb) {
+        g_query_handlers_cb(hbuf, (int32_t)sizeof(hbuf));
+        char* p = hbuf;
+        int line_idx = 0;
+        while (*p) {
+            char* nl = strchr(p, '\n');
+            if (nl) *nl = '\0';
+            if (line_idx == 0) {
+                if (p[0]) strncpy_s(hactive, sizeof(hactive), p, _TRUNCATE);
+            } else if (p[0] && hcount < IDM_HND_MAX) {
+                strncpy_s(hnames[hcount], sizeof(hnames[hcount]), p, _TRUNCATE);
+                hcount++;
+            }
+            line_idx++;
+            if (!nl) break;
+            p = nl + 1;
+        }
+    }
+    int is_auto = (_stricmp(hactive, "auto") == 0);
+    int is_none = (_stricmp(hactive, "none") == 0);
+    AppendMenuW(handler_sub, MF_STRING | (is_auto ? MF_CHECKED : 0), IDM_HND_AUTO, L"Auto (Fallback Chain)");
+    if (hcount > 0) {
+        AppendMenuW(handler_sub, MF_SEPARATOR, 0, NULL);
+        for (int i = 0; i < hcount; i++) {
+            wchar_t wname[128] = {0};
+            MultiByteToWideChar(CP_UTF8, 0, hnames[i], -1, wname, 127);
+            int chk = (_stricmp(hactive, hnames[i]) == 0) ? MF_CHECKED : 0;
+            AppendMenuW(handler_sub, MF_STRING | chk, (UINT_PTR)(IDM_HND_FIRST + i), wname);
+        }
+    } else {
+        AppendMenuW(handler_sub, MF_STRING | MF_GRAYED, 0, L"(No handlers registered yet)");
+    }
+    AppendMenuW(handler_sub, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(handler_sub, MF_STRING | (is_none ? MF_CHECKED : 0), IDM_HND_NONE, L"None (Local Only)");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)handler_sub, L"Prompt Handler");
+
+    if (st->render_cb) {
+        HMENU form_sub = CreatePopupMenu();
+        AppendMenuW(form_sub, MF_STRING | ((st->form_mode == 0) ? MF_CHECKED : 0), IDM_FORM_FULL,  L"Full Body 3D");
+        AppendMenuW(form_sub, MF_STRING | ((st->form_mode == 1) ? MF_CHECKED : 0), IDM_FORM_CHIBI, L"Chibi 3D (SD)");
+        AppendMenuW(form_sub, MF_STRING | ((st->form_mode == 2) ? MF_CHECKED : 0), IDM_FORM_BUST,  L"Close-Up Bust 3D");
+        AppendMenuW(form_sub, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(form_sub, MF_STRING, IDM_MODEL_LOAD, L"Switch 3D Model File (.fbx / .glb / .vrm)...");
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)form_sub, L"3D Model && Form");
+
+        AppendMenuW(style_sub, MF_STRING | ((st->spin_mode % 3 == 0) ? MF_CHECKED : 0), IDM_SPIN_SWAY,  L"Idle Sway (Alive)");
+        AppendMenuW(style_sub, MF_STRING | ((st->spin_mode % 3 == 1) ? MF_CHECKED : 0), IDM_SPIN_TURN,  L"360 Turntable Spin");
+        AppendMenuW(style_sub, MF_STRING | ((st->spin_mode % 3 == 2) ? MF_CHECKED : 0), IDM_SPIN_FRONT, L"Steady Front Pose");
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)style_sub, L"3D Motion Mode");
+    } else {
+        AppendMenuW(style_sub, MF_STRING | ((st->style % 4 == 0) ? MF_CHECKED : 0), IDM_STYLE_MAMBO, L"Mambo (Matikanetannhauser)");
+        AppendMenuW(style_sub, MF_STRING | ((st->style % 4 == 1) ? MF_CHECKED : 0), IDM_STYLE_CRAB,  L"Crab");
+        AppendMenuW(style_sub, MF_STRING | ((st->style % 4 == 2) ? MF_CHECKED : 0), IDM_STYLE_ORB,   L"Orb (Cortana)");
+        AppendMenuW(style_sub, MF_STRING | ((st->style % 4 == 3) ? MF_CHECKED : 0), IDM_STYLE_CODE,  L"Code </>");
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)style_sub, L"Indicator Style");
+    }
     AppendMenuW(menu, MF_STRING | (st->visible ? MF_CHECKED : 0), IDM_TOGGLE_VISIBLE, L"Show Floating Indicator");
 
     AppendMenuW(set_sub, MF_STRING, IDM_SET_CONFIG_DIR, L"Open Config Folder (policy / registry / auth)");
@@ -602,6 +719,39 @@ static void show_settings_menu(HWND hwnd, ind_state_t* st) {
             update_tray_icon(hwnd, st, NIM_MODIFY);
             ind_redraw(hwnd, st);
             break;
+        case IDM_SPIN_SWAY:
+        case IDM_SPIN_TURN:
+        case IDM_SPIN_FRONT:
+            st->spin_mode = (int)(cmd - IDM_SPIN_SWAY);
+            ind_redraw(hwnd, st);
+            break;
+        case IDM_FORM_FULL:
+        case IDM_FORM_CHIBI:
+        case IDM_FORM_BUST:
+            st->form_mode = (int)(cmd - IDM_FORM_FULL);
+            if (g_model_cb) g_model_cb(st->form_mode, NULL, g_model_ud);
+            ind_redraw(hwnd, st);
+            break;
+        case IDM_MODEL_LOAD: {
+            wchar_t file_w[MAX_PATH] = {0};
+            OPENFILENAMEW ofn;
+            memset(&ofn, 0, sizeof(ofn));
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = hwnd;
+            ofn.lpstrFilter = L"3D Models (*.fbx;*.glb;*.gltf;*.vrm)\0*.fbx;*.glb;*.gltf;*.vrm\0All Files (*.*)\0*.*\0\0";
+            ofn.lpstrFile = file_w;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+            if (GetOpenFileNameW(&ofn) && g_model_cb) {
+                char utf8[MAX_PATH * 3];
+                int n = WideCharToMultiByte(CP_UTF8, 0, file_w, -1, utf8, (int)sizeof(utf8), NULL, NULL);
+                if (n > 0) {
+                    g_model_cb(st->form_mode, utf8, g_model_ud);
+                    ind_redraw(hwnd, st);
+                }
+            }
+            break;
+        }
         case IDM_TOGGLE_VISIBLE:
             st->visible = !st->visible;
             ShowWindow(hwnd, st->visible ? SW_SHOWNOACTIVATE : SW_HIDE);
@@ -613,8 +763,14 @@ static void show_settings_menu(HWND hwnd, ind_state_t* st) {
         case IDM_SET_DISPLAY:    open_shell_target(L"ms-settings:display"); break;
         case IDM_SET_WIFI:       open_shell_target(L"ms-settings:network-wifi"); break;
         case IDM_SET_ETHERNET:   open_shell_target(L"ms-settings:network-ethernet"); break;
+        case IDM_HND_AUTO:       if (g_select_handler_cb) g_select_handler_cb("auto"); break;
+        case IDM_HND_NONE:       if (g_select_handler_cb) g_select_handler_cb("none"); break;
         case IDM_EXIT:           DestroyWindow(hwnd); break;
-        default: break;
+        default:
+            if (cmd >= IDM_HND_FIRST && cmd < (UINT)(IDM_HND_FIRST + hcount)) {
+                if (g_select_handler_cb) g_select_handler_cb(hnames[cmd - IDM_HND_FIRST]);
+            }
+            break;
     }
 }
 
@@ -632,14 +788,19 @@ static LRESULT CALLBACK ind_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ind_redraw(hwnd, st);
             } else if (wp == 2) {
                 DestroyWindow(hwnd);
+            } else if (wp == 3 && st) {
+                KillTimer(hwnd, 3);
+                if (st->action_cb) st->action_cb(1, st->action_ud);
             }
             return 0;
         case WM_LBUTTONDOWN:
             if (st) {
                 SetCapture(hwnd);
                 st->dragging = 1;
+                st->drag_moved = 0;
                 POINT pt;
                 GetCursorPos(&pt);
+                st->drag_start = pt;
                 st->drag_off.x = pt.x - st->x;
                 st->drag_off.y = pt.y - st->y;
             }
@@ -648,21 +809,35 @@ static LRESULT CALLBACK ind_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (st && st->dragging) {
                 POINT pt;
                 GetCursorPos(&pt);
-                st->x = pt.x - st->drag_off.x;
-                st->y = pt.y - st->drag_off.y;
-                ind_redraw(hwnd, st);
+                if (abs(pt.x - st->drag_start.x) > 5 || abs(pt.y - st->drag_start.y) > 5) {
+                    st->drag_moved = 1;
+                }
+                if (st->drag_moved) {
+                    st->x = pt.x - st->drag_off.x;
+                    st->y = pt.y - st->drag_off.y;
+                    ind_redraw(hwnd, st);
+                }
             }
             return 0;
         case WM_LBUTTONUP:
             if (st && st->dragging) {
+                int was_click = !st->drag_moved;
                 st->dragging = 0;
                 ReleaseCapture();
+                if (was_click && st->action_cb) {
+                    SetTimer(hwnd, 3, 220, NULL);
+                }
             }
             return 0;
         case WM_LBUTTONDBLCLK:
             if (st) {
-                st->style = (st->style + 1) % 4;
-                update_tray_icon(hwnd, st, NIM_MODIFY);
+                KillTimer(hwnd, 3);
+                if (st->render_cb) {
+                    st->spin_mode = (st->spin_mode + 1) % 3; /* 0=sway, 1=360 spin, 2=front idle */
+                } else {
+                    st->style = (st->style + 1) % 4;
+                    update_tray_icon(hwnd, st, NIM_MODIFY);
+                }
                 ind_redraw(hwnd, st);
             }
             return 0;
@@ -775,6 +950,108 @@ int32_t winctl_indicator_run_ex(
         if (duration_ms > 0) {
             SetTimer(hwnd, 2, duration_ms, NULL);
         }
+        MSG msg;
+        while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    SelectObject(mem_dc, st.old_bm);
+    DeleteObject(bm);
+    DeleteDC(mem_dc);
+    DeleteObject(st.font_pill);
+    return 1;
+}
+
+int32_t winctl_custom_indicator_run(
+    int32_t width,
+    int32_t height,
+    const char* label_utf8,
+    int32_t pos_x,
+    int32_t pos_y,
+    uint32_t duration_ms,
+    int32_t with_tray,
+    int32_t initial_form,
+    winctl_ind_render_cb render_cb,
+    void* render_ud,
+    winctl_ind_action_cb action_cb,
+    void* action_ud
+) {
+    int w = (width >= 64 && width <= 640) ? width : 240;
+    int h = (height >= 64 && height <= 640) ? height : 300;
+    HDC screen = GetDC(NULL);
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = NULL;
+    HBITMAP bm = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    HDC mem_dc = CreateCompatibleDC(screen);
+    ReleaseDC(NULL, screen);
+    if (!bm || !bits || !mem_dc) {
+        if (bm) DeleteObject(bm);
+        if (mem_dc) DeleteDC(mem_dc);
+        return 0;
+    }
+
+    RECT work;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+
+    ind_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.style = 0;
+    st.visible = 1;
+    st.tray_enabled = with_tray ? 1 : 0;
+    st.win_w = w;
+    st.win_h = h;
+    st.form_mode = initial_form;
+    st.x = (pos_x >= 0) ? pos_x : (work.right - w - 20);
+    st.y = (pos_y >= 0) ? pos_y : (work.bottom - h - 16);
+    if (label_utf8 && label_utf8[0]) {
+        snprintf(st.label, sizeof(st.label), "%s", label_utf8);
+    }
+    st.mem_dc = mem_dc;
+    st.bm = bm;
+    st.old_bm = SelectObject(mem_dc, bm);
+    st.px = (uint32_t*)bits;
+    st.font_pill = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    st.render_cb = render_cb;
+    st.render_ud = render_ud;
+    st.action_cb = action_cb;
+    st.action_ud = action_ud;
+
+    HINSTANCE hinst = GetModuleHandleW(NULL);
+    const wchar_t* cls = L"WinCtlIndicatorLayeredClass";
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.style = CS_DBLCLKS;
+    wc.lpfnWndProc = ind_wndproc;
+    wc.hInstance = hinst;
+    wc.hCursor = LoadCursorW(NULL, IDC_HAND);
+    wc.lpszClassName = cls;
+    RegisterClassW(&wc);
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+        cls, L"winctl 3d indicator",
+        WS_POPUP,
+        st.x, st.y, w, h,
+        NULL, NULL, hinst, &st
+    );
+    if (hwnd) {
+        update_tray_icon(hwnd, &st, NIM_ADD);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        ind_redraw(hwnd, &st);
+        SetTimer(hwnd, 1, 33, NULL);
+        if (duration_ms > 0) SetTimer(hwnd, 2, duration_ms, NULL);
         MSG msg;
         while (GetMessageW(&msg, NULL, 0, 0) > 0) {
             TranslateMessage(&msg);

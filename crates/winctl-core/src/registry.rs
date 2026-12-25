@@ -72,6 +72,10 @@ pub struct RegistryDocument {
     pub exported_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub default_proxy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub active_handler: Option<String>,
+    #[serde(default)]
+    pub handler_fallback: Vec<String>,
     pub entries: BTreeMap<String, RegistryEntry>,
 }
 
@@ -81,9 +85,38 @@ impl Default for RegistryDocument {
             schema_version: REGISTRY_SCHEMA_VERSION,
             exported_ms: now_ms(),
             default_proxy: None,
+            active_handler: None,
+            handler_fallback: Vec::new(),
             entries: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandlerStatus {
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub active_handler: Option<String>,
+    pub fallback_chain: Vec<String>,
+    pub resolved_chain: Vec<String>,
+    pub available_handlers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandlerAttempt {
+    pub name: String,
+    pub ok: bool,
+    pub exit_code: i32,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandlerDispatchResult {
+    pub used_handler: Option<String>,
+    pub failover: bool,
+    pub output: String,
+    pub attempts: Vec<HandlerAttempt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +196,10 @@ pub fn remove_entry(name: &str) -> Result<RegistryEntry> {
     if doc.default_proxy.as_deref() == Some(name) {
         doc.default_proxy = None;
     }
+    if doc.active_handler.as_deref() == Some(name) {
+        doc.active_handler = None;
+    }
+    doc.handler_fallback.retain(|n| n != name);
     save_registry(&mut doc)?;
     Ok(removed)
 }
@@ -280,6 +317,12 @@ pub fn import_registry_json(raw: &str, replace: bool) -> Result<ImportResult> {
     if incoming.default_proxy.is_some() {
         doc.default_proxy = incoming.default_proxy;
     }
+    if incoming.active_handler.is_some() {
+        doc.active_handler = incoming.active_handler;
+    }
+    if !incoming.handler_fallback.is_empty() {
+        doc.handler_fallback = incoming.handler_fallback;
+    }
     save_registry(&mut doc)?;
     Ok(ImportResult {
         imported: count,
@@ -340,4 +383,410 @@ pub fn run_registered_entry(name: &str, extra_args: &[String]) -> Result<ToolRun
         stderr: String::from_utf8_lossy(&out.stderr).to_string(),
         elapsed_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+fn is_runnable_handler(entry: &RegistryEntry) -> bool {
+    entry.enabled
+        && matches!(entry.kind, EntryKind::Tool | EntryKind::Service)
+        && entry
+            .command
+            .as_deref()
+            .map(|c| !c.trim().is_empty())
+            .unwrap_or(false)
+}
+
+pub fn available_handler_names(doc: &RegistryDocument) -> Vec<String> {
+    let mut tagged: Vec<String> = Vec::new();
+    let mut others: Vec<String> = Vec::new();
+    for (name, e) in &doc.entries {
+        if !is_runnable_handler(e) {
+            continue;
+        }
+        if e.tags.iter().any(|t| t.eq_ignore_ascii_case("handler")) {
+            tagged.push(name.clone());
+        } else {
+            others.push(name.clone());
+        }
+    }
+    tagged.extend(others);
+    tagged
+}
+
+pub fn resolve_handler_chain_in(doc: &RegistryDocument, explicit: Option<&str>) -> Vec<String> {
+    if let Some(ex) = explicit {
+        let ex_t = ex.trim();
+        if ex_t.eq_ignore_ascii_case("none") || ex_t.eq_ignore_ascii_case("off") {
+            return Vec::new();
+        }
+    } else if let Some(ref act) = doc.active_handler {
+        if act.eq_ignore_ascii_case("none") || act.eq_ignore_ascii_case("off") {
+            return Vec::new();
+        }
+    }
+
+    let mut chain: Vec<String> = Vec::new();
+    let push_if_valid = |chain: &mut Vec<String>, name: &str| {
+        if chain.iter().any(|x| x == name) {
+            return;
+        }
+        if let Some(e) = doc.entries.get(name) {
+            if is_runnable_handler(e) {
+                chain.push(name.to_string());
+            }
+        }
+    };
+
+    if let Some(ex) = explicit {
+        let ex_t = ex.trim();
+        if !ex_t.is_empty() && !ex_t.eq_ignore_ascii_case("auto") {
+            push_if_valid(&mut chain, ex_t);
+        }
+    } else if let Some(ref act) = doc.active_handler {
+        if !act.trim().is_empty() && !act.eq_ignore_ascii_case("auto") {
+            push_if_valid(&mut chain, act.trim());
+        }
+    }
+
+    for fb in &doc.handler_fallback {
+        push_if_valid(&mut chain, fb.trim());
+    }
+
+    if chain.is_empty() {
+        for (name, e) in &doc.entries {
+            if is_runnable_handler(e) && e.tags.iter().any(|t| t.eq_ignore_ascii_case("handler")) {
+                push_if_valid(&mut chain, name);
+            }
+        }
+    }
+
+    chain
+}
+
+pub fn resolve_handler_chain(explicit: Option<&str>) -> Result<Vec<String>> {
+    let doc = load_registry()?;
+    Ok(resolve_handler_chain_in(&doc, explicit))
+}
+
+pub fn handler_status() -> Result<HandlerStatus> {
+    let doc = load_registry()?;
+    let resolved_chain = resolve_handler_chain_in(&doc, None);
+    let available_handlers = available_handler_names(&doc);
+    Ok(HandlerStatus {
+        active_handler: doc.active_handler,
+        fallback_chain: doc.handler_fallback,
+        resolved_chain,
+        available_handlers,
+    })
+}
+
+pub fn set_active_handler(name: Option<&str>) -> Result<HandlerStatus> {
+    let mut doc = load_registry()?;
+    match name.map(|s| s.trim()) {
+        None | Some("") | Some("auto") | Some("AUTO") => {
+            doc.active_handler = None;
+        }
+        Some(n) if n.eq_ignore_ascii_case("none") || n.eq_ignore_ascii_case("off") => {
+            doc.active_handler = Some("none".to_string());
+        }
+        Some(n) => {
+            let entry = doc
+                .entries
+                .get(n)
+                .ok_or_else(|| WinCtlError::not_found(format!("handler '{n}' is not registered")))?;
+            if !is_runnable_handler(entry) {
+                return Err(WinCtlError::invalid(format!(
+                    "entry '{n}' is not an enabled tool/service with a command"
+                )));
+            }
+            doc.active_handler = Some(n.to_string());
+        }
+    }
+    save_registry(&mut doc)?;
+    handler_status()
+}
+
+pub fn set_handler_fallback(chain: Vec<String>) -> Result<HandlerStatus> {
+    let mut doc = load_registry()?;
+    let mut cleaned = Vec::new();
+    for raw in chain {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let entry = doc
+            .entries
+            .get(name)
+            .ok_or_else(|| WinCtlError::not_found(format!("fallback handler '{name}' is not registered")))?;
+        if !matches!(entry.kind, EntryKind::Tool | EntryKind::Service) {
+            return Err(WinCtlError::invalid(format!(
+                "fallback entry '{name}' must be a tool or service"
+            )));
+        }
+        if !cleaned.iter().any(|x| x == name) {
+            cleaned.push(name.to_string());
+        }
+    }
+    doc.handler_fallback = cleaned;
+    save_registry(&mut doc)?;
+    handler_status()
+}
+
+pub fn dispatch_handler_chain(
+    explicit: Option<&str>,
+    prompt_text: &str,
+    attachment: Option<&str>,
+    prev_title: &str,
+    prev_exe: &str,
+    stdin_json: &str,
+) -> Result<HandlerDispatchResult> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let doc = load_registry()?;
+    let chain = resolve_handler_chain_in(&doc, explicit);
+    if chain.is_empty() {
+        // If user explicitly named a nonexistent handler, report not_found instead of silent no-op
+        if let Some(ex) = explicit {
+            let ex_t = ex.trim();
+            if !ex_t.is_empty()
+                && !ex_t.eq_ignore_ascii_case("auto")
+                && !ex_t.eq_ignore_ascii_case("none")
+                && !ex_t.eq_ignore_ascii_case("off")
+            {
+                return Err(WinCtlError::not_found(format!(
+                    "registered handler '{ex_t}' not found or disabled"
+                )));
+            }
+        }
+        return Ok(HandlerDispatchResult {
+            used_handler: None,
+            failover: false,
+            output: String::new(),
+            attempts: Vec::new(),
+        });
+    }
+
+    let att = attachment.unwrap_or("");
+    let mut attempts = Vec::with_capacity(chain.len());
+
+    for (idx, name) in chain.iter().enumerate() {
+        let Some(entry) = doc.entries.get(name) else {
+            continue;
+        };
+        let Some(program) = entry.command.as_deref().filter(|s| !s.trim().is_empty()) else {
+            attempts.push(HandlerAttempt {
+                name: name.clone(),
+                ok: false,
+                exit_code: -1,
+                elapsed_ms: 0,
+                error: Some("missing command".to_string()),
+            });
+            continue;
+        };
+
+        let uses_prompt_template = entry.args.iter().any(|a| a.contains("{prompt}"));
+        let expanded_args: Vec<String> = entry
+            .args
+            .iter()
+            .map(|a| {
+                a.replace("{prompt}", prompt_text)
+                    .replace("{attachment}", att)
+                    .replace("{prev_title}", prev_title)
+                    .replace("{prev_exe}", prev_exe)
+            })
+            .collect();
+
+        let mut cmd = Command::new(program);
+        cmd.args(&expanded_args)
+            .stdin(if uses_prompt_template {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(ref cwd) = entry.cwd {
+            cmd.current_dir(cwd);
+        }
+
+        let proxy_name = entry.proxy_ref.as_deref().or(doc.default_proxy.as_deref());
+        if let Some(pn) = proxy_name {
+            if let Some(proxy) = doc.entries.get(pn) {
+                if proxy.enabled && proxy.kind == EntryKind::Proxy {
+                    if let Some(ref url) = proxy.url {
+                        cmd.env("HTTP_PROXY", url);
+                        cmd.env("HTTPS_PROXY", url);
+                        cmd.env("ALL_PROXY", url);
+                    }
+                    if !proxy.no_proxy.is_empty() {
+                        cmd.env("NO_PROXY", proxy.no_proxy.join(","));
+                    }
+                }
+            }
+        }
+
+        cmd.env("WINCTL_PROMPT", prompt_text);
+        cmd.env("WINCTL_ATTACHMENT", att);
+        cmd.env("WINCTL_PREV_TITLE", prev_title);
+        cmd.env("WINCTL_PREV_EXE", prev_exe);
+        for (k, v) in &entry.env {
+            cmd.env(k, v);
+        }
+
+        let start = Instant::now();
+        match cmd.spawn() {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = writeln!(stdin, "{stdin_json}");
+                }
+                match child.wait_with_output() {
+                    Ok(out) => {
+                        let elapsed_ms = start.elapsed().as_millis() as u64;
+                        let code = out.status.code().unwrap_or(-1);
+                        let stdout_s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        let stderr_s = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        if out.status.success() && (!stdout_s.is_empty() || !stderr_s.is_empty()) {
+                            let reply = if !stdout_s.is_empty() { stdout_s } else { stderr_s };
+                            attempts.push(HandlerAttempt {
+                                name: name.clone(),
+                                ok: true,
+                                exit_code: code,
+                                elapsed_ms,
+                                error: None,
+                            });
+                            return Ok(HandlerDispatchResult {
+                                used_handler: Some(name.clone()),
+                                failover: idx > 0,
+                                output: reply,
+                                attempts,
+                            });
+                        } else {
+                            let err_msg = if !stderr_s.is_empty() {
+                                stderr_s
+                            } else if !out.status.success() {
+                                format!("exit code {code}")
+                            } else {
+                                "empty output".to_string()
+                            };
+                            attempts.push(HandlerAttempt {
+                                name: name.clone(),
+                                ok: false,
+                                exit_code: code,
+                                elapsed_ms,
+                                error: Some(err_msg),
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        attempts.push(HandlerAttempt {
+                            name: name.clone(),
+                            ok: false,
+                            exit_code: -1,
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                            error: Some(e.to_string()),
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                attempts.push(HandlerAttempt {
+                    name: name.clone(),
+                    ok: false,
+                    exit_code: -1,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    error: Some(e.to_string()),
+                });
+            }
+        }
+    }
+
+    Ok(HandlerDispatchResult {
+        used_handler: None,
+        failover: attempts.len() > 1,
+        output: String::new(),
+        attempts,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_handler_switch_and_failover() {
+        let tmp = std::env::temp_dir().join(format!("winctl_reg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("WINCTL_CONFIG_DIR", &tmp);
+
+        // Register a failing primary and a working backup (purely dynamic, zero hardcoding)
+        register_entry(RegistryEntry {
+            name: "primary_fail".into(),
+            kind: EntryKind::Tool,
+            command: Some("cmd".into()),
+            args: vec!["/C".into(), "exit 7".into()],
+            cwd: None,
+            url: None,
+            cdp_port: None,
+            proxy_ref: None,
+            no_proxy: vec![],
+            env: BTreeMap::new(),
+            tags: vec!["handler".into()],
+            requires_elevation: false,
+            enabled: true,
+            description: Some("simulated failing primary".into()),
+            updated_ms: 0,
+        })
+        .unwrap();
+
+        register_entry(RegistryEntry {
+            name: "backup_ok".into(),
+            kind: EntryKind::Tool,
+            command: Some("cmd".into()),
+            args: vec!["/C".into(), "echo reply:{prompt}".into()],
+            cwd: None,
+            url: None,
+            cdp_port: None,
+            proxy_ref: None,
+            no_proxy: vec![],
+            env: BTreeMap::new(),
+            tags: vec!["handler".into()],
+            requires_elevation: false,
+            enabled: true,
+            description: Some("simulated healthy backup".into()),
+            updated_ms: 0,
+        })
+        .unwrap();
+
+        set_active_handler(Some("primary_fail")).unwrap();
+        set_handler_fallback(vec!["primary_fail".into(), "backup_ok".into()]).unwrap();
+
+        let st = handler_status().unwrap();
+        assert_eq!(st.active_handler.as_deref(), Some("primary_fail"));
+        assert_eq!(st.resolved_chain, vec!["primary_fail", "backup_ok"]);
+
+        let res = dispatch_handler_chain(None, "hello_mambo", None, "Desktop", "explorer.exe", "{}").unwrap();
+        assert_eq!(res.used_handler.as_deref(), Some("backup_ok"));
+        assert!(res.failover);
+        assert_eq!(res.attempts.len(), 2);
+        assert!(!res.attempts[0].ok);
+        assert!(res.attempts[1].ok);
+        assert!(res.output.contains("reply:hello_mambo"));
+
+        // Dynamic switch to backup_ok directly -> no failover needed
+        set_active_handler(Some("backup_ok")).unwrap();
+        let res2 = dispatch_handler_chain(None, "direct", None, "", "", "{}").unwrap();
+        assert_eq!(res2.used_handler.as_deref(), Some("backup_ok"));
+        assert!(!res2.failover);
+        assert_eq!(res2.attempts.len(), 1);
+
+        // Dynamic disable ("none") -> empty chain
+        set_active_handler(Some("none")).unwrap();
+        let res3 = dispatch_handler_chain(None, "local_only", None, "", "", "{}").unwrap();
+        assert_eq!(res3.used_handler, None);
+        assert!(res3.attempts.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+        std::env::remove_var("WINCTL_CONFIG_DIR");
+    }
 }

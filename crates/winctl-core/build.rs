@@ -12,8 +12,8 @@ fn main() {
         .warnings(true)
         .compile("winctl_native");
     for lib in [
-        "user32", "gdi32", "dwmapi", "shell32", "dxva2", "wlanapi", "iphlpapi", "ws2_32",
-        "setupapi", "bcrypt", "crypt32",
+        "user32", "gdi32", "dwmapi", "shell32", "comdlg32", "dxva2", "wlanapi", "iphlpapi",
+        "ws2_32", "setupapi", "bcrypt", "crypt32",
     ] {
         println!("cargo:rustc-link-lib={lib}");
     }

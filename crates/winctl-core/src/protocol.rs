@@ -604,6 +604,15 @@ pub enum Request {
         #[serde(default)]
         name: Option<String>,
     },
+    RegistryHandlerStatus,
+    RegistryHandlerSet {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    RegistryHandlerFallback {
+        #[serde(default)]
+        chain: Vec<String>,
+    },
     RegistryExport {
         #[serde(default)]
         out: Option<String>,

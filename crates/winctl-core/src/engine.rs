@@ -380,6 +380,15 @@ impl Engine {
                 let cur = registry::set_default_proxy(name.as_deref())?;
                 Ok(json!({ "default_proxy": cur }))
             }
+            Request::RegistryHandlerStatus => {
+                Ok(serde_json::to_value(registry::handler_status()?).unwrap())
+            }
+            Request::RegistryHandlerSet { name } => {
+                Ok(serde_json::to_value(registry::set_active_handler(name.as_deref())?).unwrap())
+            }
+            Request::RegistryHandlerFallback { chain } => {
+                Ok(serde_json::to_value(registry::set_handler_fallback(chain)?).unwrap())
+            }
             Request::RegistryExport {
                 out,
                 include_secrets,
@@ -975,6 +984,9 @@ pub fn request_op_name(req: &Request) -> &'static str {
         Request::RegistryGet { .. } => "registry_get",
         Request::RegistryList { .. } => "registry_list",
         Request::RegistryDefaultProxy { .. } => "registry_default_proxy",
+        Request::RegistryHandlerStatus => "registry_handler_status",
+        Request::RegistryHandlerSet { .. } => "registry_handler_set",
+        Request::RegistryHandlerFallback { .. } => "registry_handler_fallback",
         Request::RegistryExport { .. } => "registry_export",
         Request::RegistryImport { .. } => "registry_import",
         Request::RegistryRun { .. } => "registry_run",
