@@ -1,0 +1,564 @@
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+use crate::capture::{RgbaImage, save_png};
+use crate::error::{Result, WinCtlError};
+use crate::input::parse_key_chord;
+use crate::protocol::Rect;
+use crate::registry::{EntryKind, load_registry};
+use crate::win32::{hwnd_from_u64, init_dpi_awareness, inspect_window};
+
+/* ---------- C11 overlay_native.c FFI ---------- */
+
+#[repr(C)]
+struct RawPromptResult {
+    submitted: i32,
+    prev_hwnd: u64,
+    cursor_x: i32,
+    cursor_y: i32,
+    text: [c_char; 2048],
+}
+
+#[repr(C)]
+struct RawSketchResult {
+    committed: i32,
+    stroke_count: i32,
+    crop_x: i32,
+    crop_y: i32,
+    crop_w: i32,
+    crop_h: i32,
+    vscreen_x: i32,
+    vscreen_y: i32,
+    vscreen_w: i32,
+    vscreen_h: i32,
+    rgba_buf: *mut u8,
+    out_w: u32,
+    out_h: u32,
+}
+
+#[repr(C)]
+struct RawPickResult {
+    committed: i32,
+    x: i32,
+    y: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    hex: [c_char; 16],
+    hwnd: u64,
+    title: [c_char; 256],
+}
+
+#[repr(C)]
+pub struct RawHotkeySpec {
+    pub id: i32,
+    pub modifiers: u32,
+    pub vk: u32,
+}
+
+#[repr(C)]
+struct RawHotkeyPump {
+    _opaque: [u8; 0],
+}
+
+type RawHotkeyCb = extern "C" fn(i32, *mut c_void);
+
+extern "C" {
+    fn winctl_overlay_hud_show(
+        title_utf8: *const c_char,
+        text_utf8: *const c_char,
+        ttl_ms: u32,
+        pos_x: i32,
+        pos_y: i32,
+    ) -> i32;
+
+    fn winctl_overlay_prompt(
+        header_utf8: *const c_char,
+        initial_utf8: *const c_char,
+        at_cursor: i32,
+        timeout_ms: u32,
+        out: *mut RawPromptResult,
+    ) -> i32;
+
+    fn winctl_overlay_sketch(
+        full_screen: i32,
+        padding: i32,
+        timeout_ms: u32,
+        out: *mut RawSketchResult,
+    ) -> i32;
+
+    fn winctl_overlay_snip(timeout_ms: u32, out: *mut RawSketchResult) -> i32;
+
+    fn winctl_overlay_pick(copy_hex: i32, timeout_ms: u32, out: *mut RawPickResult) -> i32;
+
+    fn winctl_overlay_free_buf(ptr: *mut u8);
+
+    fn winctl_hotkey_start(
+        specs: *const RawHotkeySpec,
+        count: u32,
+        cb: RawHotkeyCb,
+        user_data: *mut c_void,
+        out_registered: *mut u32,
+    ) -> *mut RawHotkeyPump;
+
+    fn winctl_hotkey_stop(pump: *mut RawHotkeyPump);
+}
+
+fn cbuf(buf: &[c_char]) -> String {
+    unsafe { CStr::from_ptr(buf.as_ptr()).to_string_lossy().to_string() }
+}
+
+/* ---------- Public Overlay Models ---------- */
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptResult {
+    pub submitted: bool,
+    pub text: String,
+    pub prev_hwnd: u64,
+    pub prev_exe: String,
+    pub prev_title: String,
+    pub cursor: (i32, i32),
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub attachment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub handler_output: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SketchResult {
+    pub committed: bool,
+    pub chained_prompt: bool,
+    pub stroke_count: i32,
+    pub path: String,
+    pub rect: Rect,
+    pub width: u32,
+    pub height: u32,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub prompt: Option<PromptResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnipResult {
+    pub committed: bool,
+    pub path: String,
+    pub rect: Rect,
+    pub width: u32,
+    pub height: u32,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub prompt: Option<PromptResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PickResult {
+    pub committed: bool,
+    pub x: i32,
+    pub y: i32,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub hex: String,
+    pub hwnd: u64,
+    pub title: String,
+    pub copied: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HudResult {
+    pub shown: bool,
+    pub title: String,
+    pub ttl_ms: u32,
+}
+
+/* ---------- Operations ---------- */
+
+pub fn show_hud(title: &str, text: &str, ttl_ms: u32, x: i32, y: i32) -> Result<HudResult> {
+    init_dpi_awareness();
+    let t_c = CString::new(title.replace('\0', " ")).unwrap_or_default();
+    let b_c = CString::new(text.replace('\0', " ")).unwrap_or_default();
+    let ok = unsafe { winctl_overlay_hud_show(t_c.as_ptr(), b_c.as_ptr(), ttl_ms, x, y) };
+    if ok == 0 {
+        return Err(WinCtlError::win32("failed to create native HUD window"));
+    }
+    Ok(HudResult {
+        shown: true,
+        title: title.to_string(),
+        ttl_ms,
+    })
+}
+
+fn dispatch_prompt_handler(handler_name: &str, payload: &PromptResult, show_brief_hud: bool) -> Result<String> {
+    let doc = load_registry()?;
+    let entry = doc
+        .entries
+        .get(handler_name)
+        .ok_or_else(|| WinCtlError::not_found(format!("registered handler '{handler_name}' not found")))?;
+    if !entry.enabled {
+        return Err(WinCtlError::invalid(format!("handler '{handler_name}' is disabled")));
+    }
+    let program = entry
+        .command
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| WinCtlError::invalid(format!("handler '{handler_name}' has no command")))?;
+
+    let mut cmd = Command::new(program);
+    cmd.args(&entry.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(ref cwd) = entry.cwd {
+        cmd.current_dir(cwd);
+    }
+    let proxy_name = entry.proxy_ref.as_deref().or(doc.default_proxy.as_deref());
+    if let Some(pn) = proxy_name {
+        if let Some(proxy) = doc.entries.get(pn) {
+            if proxy.enabled && proxy.kind == EntryKind::Proxy {
+                if let Some(ref url) = proxy.url {
+                    cmd.env("HTTP_PROXY", url);
+                    cmd.env("HTTPS_PROXY", url);
+                }
+            }
+        }
+    }
+    for (k, v) in &entry.env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let json_in = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+        let _ = writeln!(stdin, "{json_in}");
+    }
+    let out = child.wait_with_output()?;
+    let reply = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let display = if reply.is_empty() {
+        String::from_utf8_lossy(&out.stderr).trim().to_string()
+    } else {
+        reply
+    };
+
+    if show_brief_hud && !display.is_empty() {
+        let _ = show_hud(&format!("winctl · {handler_name}"), &display, 6000, -1, -1);
+    }
+    Ok(display)
+}
+
+pub fn run_prompt(
+    header: &str,
+    initial: &str,
+    at_cursor: bool,
+    timeout_ms: u32,
+    attachment: Option<String>,
+    handler: Option<&str>,
+    brief_hud: bool,
+) -> Result<PromptResult> {
+    init_dpi_awareness();
+    let hdr_c = CString::new(header.replace('\0', " ")).unwrap_or_default();
+    let init_c = CString::new(initial.replace('\0', " ")).unwrap_or_default();
+    let mut raw: RawPromptResult = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        winctl_overlay_prompt(
+            hdr_c.as_ptr(),
+            init_c.as_ptr(),
+            if at_cursor { 1 } else { 0 },
+            timeout_ms,
+            &mut raw,
+        )
+    };
+    if ok == 0 {
+        return Err(WinCtlError::win32("failed to open native prompt overlay"));
+    }
+
+    let (prev_exe, prev_title) = if raw.prev_hwnd != 0 {
+        inspect_window(hwnd_from_u64(raw.prev_hwnd))
+            .map(|w| (w.exe, w.title))
+            .unwrap_or_default()
+    } else {
+        (String::new(), String::new())
+    };
+
+    let mut result = PromptResult {
+        submitted: raw.submitted != 0,
+        text: cbuf(&raw.text),
+        prev_hwnd: raw.prev_hwnd,
+        prev_exe,
+        prev_title,
+        cursor: (raw.cursor_x, raw.cursor_y),
+        attachment,
+        handler_output: None,
+    };
+
+    if result.submitted {
+        if let Some(h) = handler {
+            let reply = dispatch_prompt_handler(h, &result, brief_hud)?;
+            result.handler_output = Some(reply);
+        }
+    }
+    Ok(result)
+}
+
+pub fn run_sketch(
+    out_path: &str,
+    full_screen: bool,
+    padding: i32,
+    timeout_ms: u32,
+    handler: Option<&str>,
+    brief_hud: bool,
+) -> Result<SketchResult> {
+    init_dpi_awareness();
+    let mut raw: RawSketchResult = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        winctl_overlay_sketch(
+            if full_screen { 1 } else { 0 },
+            padding,
+            timeout_ms,
+            &mut raw,
+        )
+    };
+    if ok == 0 {
+        return Err(WinCtlError::win32("failed to open native sketch overlay"));
+    }
+
+    let committed = raw.committed > 0;
+    let chained = raw.committed == 2;
+    let mut saved_path = String::new();
+
+    if committed && !raw.rgba_buf.is_null() && raw.out_w > 0 && raw.out_h > 0 {
+        let len = (raw.out_w as usize) * (raw.out_h as usize) * 4;
+        let data = unsafe { std::slice::from_raw_parts(raw.rgba_buf, len).to_vec() };
+        unsafe { winctl_overlay_free_buf(raw.rgba_buf) };
+        let img = RgbaImage {
+            width: raw.out_w,
+            height: raw.out_h,
+            data,
+        };
+        save_png(&img, Path::new(out_path))?;
+        saved_path = out_path.to_string();
+    } else if !raw.rgba_buf.is_null() {
+        unsafe { winctl_overlay_free_buf(raw.rgba_buf) };
+    }
+
+    let prompt = if chained {
+        Some(run_prompt(
+            "winctl · prompt on sketch",
+            "",
+            false,
+            timeout_ms,
+            Some(saved_path.clone()),
+            handler,
+            brief_hud,
+        )?)
+    } else {
+        None
+    };
+
+    Ok(SketchResult {
+        committed,
+        chained_prompt: chained,
+        stroke_count: raw.stroke_count,
+        path: saved_path,
+        rect: Rect {
+            x: raw.crop_x,
+            y: raw.crop_y,
+            w: raw.crop_w,
+            h: raw.crop_h,
+        },
+        width: raw.out_w,
+        height: raw.out_h,
+        prompt,
+    })
+}
+
+pub fn run_snip(
+    out_path: &str,
+    timeout_ms: u32,
+    chain_prompt: bool,
+    handler: Option<&str>,
+    brief_hud: bool,
+) -> Result<SnipResult> {
+    init_dpi_awareness();
+    let mut raw: RawSketchResult = unsafe { std::mem::zeroed() };
+    let ok = unsafe { winctl_overlay_snip(timeout_ms, &mut raw) };
+    if ok == 0 {
+        return Err(WinCtlError::win32("failed to open native snip overlay"));
+    }
+
+    let committed = raw.committed > 0;
+    let mut saved_path = String::new();
+    if committed && !raw.rgba_buf.is_null() && raw.out_w > 0 && raw.out_h > 0 {
+        let len = (raw.out_w as usize) * (raw.out_h as usize) * 4;
+        let data = unsafe { std::slice::from_raw_parts(raw.rgba_buf, len).to_vec() };
+        unsafe { winctl_overlay_free_buf(raw.rgba_buf) };
+        let img = RgbaImage {
+            width: raw.out_w,
+            height: raw.out_h,
+            data,
+        };
+        save_png(&img, Path::new(out_path))?;
+        saved_path = out_path.to_string();
+    } else if !raw.rgba_buf.is_null() {
+        unsafe { winctl_overlay_free_buf(raw.rgba_buf) };
+    }
+
+    let prompt = if committed && chain_prompt {
+        Some(run_prompt(
+            "winctl · prompt on snip",
+            "",
+            false,
+            timeout_ms,
+            Some(saved_path.clone()),
+            handler,
+            brief_hud,
+        )?)
+    } else {
+        None
+    };
+
+    Ok(SnipResult {
+        committed,
+        path: saved_path,
+        rect: Rect {
+            x: raw.crop_x,
+            y: raw.crop_y,
+            w: raw.crop_w,
+            h: raw.crop_h,
+        },
+        width: raw.out_w,
+        height: raw.out_h,
+        prompt,
+    })
+}
+
+pub fn run_pick(copy_hex: bool, timeout_ms: u32) -> Result<PickResult> {
+    init_dpi_awareness();
+    let mut raw: RawPickResult = unsafe { std::mem::zeroed() };
+    let ok = unsafe { winctl_overlay_pick(if copy_hex { 1 } else { 0 }, timeout_ms, &mut raw) };
+    if ok == 0 {
+        return Err(WinCtlError::win32("failed to open native eyedropper overlay"));
+    }
+    Ok(PickResult {
+        committed: raw.committed != 0,
+        x: raw.x,
+        y: raw.y,
+        r: raw.r,
+        g: raw.g,
+        b: raw.b,
+        hex: cbuf(&raw.hex),
+        hwnd: raw.hwnd,
+        title: cbuf(&raw.title),
+        copied: raw.committed != 0 && copy_hex,
+    })
+}
+
+/* ---------- Global Hotkey Pump ---------- */
+
+pub fn parse_hotkey_spec(id: i32, chord: &str) -> Result<RawHotkeySpec> {
+    let mut mods: u32 = 0;
+    let mut key_part: Option<String> = None;
+    for part in chord.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        let low = part.to_ascii_lowercase();
+        match low.as_str() {
+            "alt" | "menu" => mods |= 0x0001,
+            "ctrl" | "control" => mods |= 0x0002,
+            "shift" => mods |= 0x0004,
+            "win" | "super" | "meta" => mods |= 0x0008,
+            _ => {
+                if key_part.is_some() {
+                    return Err(WinCtlError::invalid(format!(
+                        "hotkey '{chord}' has multiple non-modifier keys"
+                    )));
+                }
+                key_part = Some(low);
+            }
+        }
+    }
+    let key = key_part.ok_or_else(|| WinCtlError::invalid(format!("hotkey '{chord}' missing key")))?;
+    let vks = parse_key_chord(&key)?;
+    let vk = vks[0].0 as u32;
+    Ok(RawHotkeySpec {
+        id,
+        modifiers: mods,
+        vk,
+    })
+}
+
+struct HotkeyCbState {
+    cb: Arc<Mutex<Box<dyn FnMut(i32) + Send>>>,
+}
+
+extern "C" fn hotkey_trampoline(id: i32, ud: *mut c_void) {
+    if ud.is_null() {
+        return;
+    }
+    let st = unsafe { &*(ud as *const HotkeyCbState) };
+    if let Ok(mut f) = st.cb.lock() {
+        f(id);
+    }
+}
+
+pub struct HotkeyHandle {
+    pump: *mut RawHotkeyPump,
+    cb_state: *mut HotkeyCbState,
+    pub registered: u32,
+}
+
+unsafe impl Send for HotkeyHandle {}
+
+impl HotkeyHandle {
+    pub fn start<F>(specs: &[RawHotkeySpec], cb: F) -> Result<Self>
+    where
+        F: FnMut(i32) + Send + 'static,
+    {
+        if specs.is_empty() {
+            return Err(WinCtlError::invalid("at least one hotkey spec is required"));
+        }
+        let st = Box::into_raw(Box::new(HotkeyCbState {
+            cb: Arc::new(Mutex::new(Box::new(cb))),
+        }));
+        let mut reg = 0u32;
+        let pump = unsafe {
+            winctl_hotkey_start(
+                specs.as_ptr(),
+                specs.len() as u32,
+                hotkey_trampoline,
+                st as *mut c_void,
+                &mut reg,
+            )
+        };
+        if pump.is_null() {
+            unsafe { drop(Box::from_raw(st)) };
+            return Err(WinCtlError::win32("winctl_hotkey_start failed"));
+        }
+        Ok(Self {
+            pump,
+            cb_state: st,
+            registered: reg,
+        })
+    }
+
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        if !self.pump.is_null() {
+            unsafe { winctl_hotkey_stop(self.pump) };
+            self.pump = std::ptr::null_mut();
+        }
+        if !self.cb_state.is_null() {
+            unsafe { drop(Box::from_raw(self.cb_state)) };
+            self.cb_state = std::ptr::null_mut();
+        }
+    }
+}
+
+impl Drop for HotkeyHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}

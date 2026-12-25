@@ -103,6 +103,14 @@ winctl state maximize --title "Notepad"
 winctl policy show                                  # default blocks synthetic HTML/browser wrappers
 winctl policy set --require-registered-launch true --passkey 123456
 winctl policy export -o policy.json
+
+# Native anywhere overlays & global hotkeys (zero browser/WebView)
+winctl prompt --at-cursor --handler my-tool --hud
+winctl sketch -o sketch.png --handler my-tool --hud   # Shift=box, Alt=arrow, 1-4=color, Tab=chain prompt
+winctl snip -o region.png --prompt
+winctl pick                                         # eyedropper: #RRGGBB + coords + window
+winctl hud --title "Result" --text "Done in 4ms" --ttl-ms 4000
+winctl hotkey --bind "alt+shift+space=prompt" --bind "alt+shift+s=sketch" --bind "alt+shift+x=snip" --bind "alt+shift+c=pick"
 ```
 
 ## C ABI

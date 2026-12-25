@@ -19,6 +19,9 @@ use winctl_core::hardware::{
     WifiNetwork,
 };
 use winctl_core::logging::{init_tracing, read_tail};
+use winctl_core::overlay::{
+    HotkeyHandle, HudResult, PickResult, PromptResult, SketchResult, SnipResult, parse_hotkey_spec,
+};
 use winctl_core::policy::{PolicyConfig, PolicyPatch};
 use winctl_core::protocol::{
     ActionResult, BatchResult, CdpTarget, DaemonStatus, EventKind, InputMode, MouseButton, Request,
@@ -385,6 +388,86 @@ enum Cmd {
     Policy {
         #[command(subcommand)]
         action: PolicyCmd,
+    },
+    /// Native anywhere floating prompt bar (captures foreground context + optional registered handler)
+    Prompt {
+        #[arg(long, default_value = "winctl prompt")]
+        header: String,
+        #[arg(long, default_value = "")]
+        initial: String,
+        #[arg(long)]
+        at_cursor: bool,
+        #[arg(long, default_value_t = 0)]
+        timeout_ms: u32,
+        #[arg(long)]
+        attachment: Option<String>,
+        #[arg(long, help = "Registered registry.json entry name to receive prompt JSON on stdin")]
+        handler: Option<String>,
+        #[arg(long, help = "Show handler output in native brief-answer HUD")]
+        hud: bool,
+    },
+    /// Native anywhere frozen-screen sketch overlay (ink, Shift=box, Alt=arrow, Tab=chain prompt)
+    Sketch {
+        #[arg(short, long, default_value = "sketch.png")]
+        out: String,
+        #[arg(long)]
+        full_screen: bool,
+        #[arg(long, default_value_t = 48)]
+        padding: i32,
+        #[arg(long, default_value_t = 0)]
+        timeout_ms: u32,
+        #[arg(long)]
+        handler: Option<String>,
+        #[arg(long)]
+        hud: bool,
+    },
+    /// Native anywhere rubber-band screen region snip
+    Snip {
+        #[arg(short, long, default_value = "snip.png")]
+        out: String,
+        #[arg(long, default_value_t = 0)]
+        timeout_ms: u32,
+        #[arg(long, help = "Open anywhere prompt attached to the snipped image")]
+        prompt: bool,
+        #[arg(long)]
+        handler: Option<String>,
+        #[arg(long)]
+        hud: bool,
+    },
+    /// Native anywhere pixel/color/coord/window eyedropper (auto-copies #RRGGBB)
+    Pick {
+        #[arg(long, help = "Do not copy hex color to clipboard")]
+        no_copy: bool,
+        #[arg(long, default_value_t = 0)]
+        timeout_ms: u32,
+    },
+    /// Native topmost non-focus-stealing brief-answer HUD card
+    Hud {
+        #[arg(long, default_value = "winctl")]
+        title: String,
+        #[arg(short, long)]
+        text: String,
+        #[arg(long, default_value_t = 4500)]
+        ttl_ms: u32,
+        #[arg(long, allow_hyphen_values = true, default_value_t = -1)]
+        x: i32,
+        #[arg(long, allow_hyphen_values = true, default_value_t = -1)]
+        y: i32,
+    },
+    /// Listen for global Windows hotkeys (RegisterHotKey) and trigger overlays or registered tools
+    Hotkey {
+        #[arg(
+            long = "bind",
+            required = true,
+            help = "chord=action (e.g. alt+shift+space=prompt, alt+shift+s=sketch, alt+shift+x=snip, alt+shift+c=pick, or registered tool name)"
+        )]
+        binds: Vec<String>,
+        #[arg(long, help = "Handler name from registry.json for prompt/sketch")]
+        handler: Option<String>,
+        #[arg(long, help = "Show brief-answer HUD for handler replies")]
+        hud: bool,
+        #[arg(long, default_value_t = 0, help = "Exit after N ms (0 = run until Ctrl+C)")]
+        duration_ms: u64,
     },
 }
 
@@ -1253,7 +1336,278 @@ fn run(cli: Cli, pipe: &str) -> Result<(), WinCtlError> {
         Cmd::Auth { action } => handle_auth(&cli, pipe, action),
         Cmd::Elevate { code, args } => handle_elevate(&cli, pipe, code, args),
         Cmd::Policy { action } => handle_policy(&cli, pipe, action),
+        Cmd::Prompt {
+            header,
+            initial,
+            at_cursor,
+            timeout_ms,
+            attachment,
+            handler,
+            hud,
+        } => {
+            let res: PromptResult = unwrap_data(exec_req(
+                &cli,
+                pipe,
+                Request::Prompt {
+                    header: header.clone(),
+                    initial: initial.clone(),
+                    at_cursor: *at_cursor,
+                    timeout_ms: *timeout_ms,
+                    attachment: attachment.clone(),
+                    handler: handler.clone(),
+                    hud: *hud,
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&res).unwrap());
+            } else if res.submitted {
+                println!("prompt: \"{}\" (ctx={} \"{}\")", res.text, res.prev_exe, res.prev_title);
+                if let Some(ref out) = res.handler_output {
+                    println!("{out}");
+                }
+            } else {
+                println!("prompt cancelled");
+            }
+            Ok(())
+        }
+        Cmd::Sketch {
+            out,
+            full_screen,
+            padding,
+            timeout_ms,
+            handler,
+            hud,
+        } => {
+            let res: SketchResult = unwrap_data(exec_req(
+                &cli,
+                pipe,
+                Request::Sketch {
+                    out: out.clone(),
+                    full_screen: *full_screen,
+                    padding: *padding,
+                    timeout_ms: *timeout_ms,
+                    handler: handler.clone(),
+                    hud: *hud,
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&res).unwrap());
+            } else if res.committed {
+                println!(
+                    "sketch saved {} ({}x{}, {} strokes)",
+                    res.path, res.width, res.height, res.stroke_count
+                );
+                if let Some(ref p) = res.prompt {
+                    if p.submitted {
+                        println!("chained prompt: \"{}\"", p.text);
+                    }
+                }
+            } else {
+                println!("sketch cancelled");
+            }
+            Ok(())
+        }
+        Cmd::Snip {
+            out,
+            timeout_ms,
+            prompt,
+            handler,
+            hud,
+        } => {
+            let res: SnipResult = unwrap_data(exec_req(
+                &cli,
+                pipe,
+                Request::Snip {
+                    out: out.clone(),
+                    timeout_ms: *timeout_ms,
+                    chain_prompt: *prompt,
+                    handler: handler.clone(),
+                    hud: *hud,
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&res).unwrap());
+            } else if res.committed {
+                println!(
+                    "snip saved {} ({}x{} at {},{})",
+                    res.path, res.width, res.height, res.rect.x, res.rect.y
+                );
+            } else {
+                println!("snip cancelled");
+            }
+            Ok(())
+        }
+        Cmd::Pick {
+            no_copy,
+            timeout_ms,
+        } => {
+            let res: PickResult = unwrap_data(exec_req(
+                &cli,
+                pipe,
+                Request::Pick {
+                    copy: !*no_copy,
+                    timeout_ms: *timeout_ms,
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&res).unwrap());
+            } else if res.committed {
+                println!(
+                    "{} rgb({},{},{}) @({},{}) hwnd=0x{:X} \"{}\"{}",
+                    res.hex,
+                    res.r,
+                    res.g,
+                    res.b,
+                    res.x,
+                    res.y,
+                    res.hwnd,
+                    res.title,
+                    if res.copied { " [copied]" } else { "" }
+                );
+            } else {
+                println!("pick cancelled");
+            }
+            Ok(())
+        }
+        Cmd::Hud {
+            title,
+            text,
+            ttl_ms,
+            x,
+            y,
+        } => {
+            let res: HudResult = unwrap_data(exec_req(
+                &cli,
+                pipe,
+                Request::Hud {
+                    title: title.clone(),
+                    text: text.clone(),
+                    ttl_ms: *ttl_ms,
+                    x: *x,
+                    y: *y,
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&res).unwrap());
+            } else {
+                println!("hud shown ({}ms)", res.ttl_ms);
+            }
+            Ok(())
+        }
+        Cmd::Hotkey {
+            binds,
+            handler,
+            hud,
+            duration_ms,
+        } => handle_hotkey(&cli, pipe, binds, handler.as_deref(), *hud, *duration_ms),
     }
+}
+
+fn handle_hotkey(
+    cli: &Cli,
+    pipe: &str,
+    binds: &[String],
+    handler: Option<&str>,
+    hud: bool,
+    duration_ms: u64,
+) -> Result<(), WinCtlError> {
+    let mut specs = Vec::new();
+    let mut actions: Vec<(String, String)> = Vec::new();
+    for (idx, b) in binds.iter().enumerate() {
+        let Some((chord, act)) = b.split_once('=') else {
+            return Err(WinCtlError::invalid(format!(
+                "invalid --bind '{b}'; expected chord=action"
+            )));
+        };
+        specs.push(parse_hotkey_spec((idx + 1) as i32, chord)?);
+        actions.push((chord.trim().to_string(), act.trim().to_string()));
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<i32>();
+    let handle = HotkeyHandle::start(&specs, move |id| {
+        let _ = tx.send(id);
+    })?;
+
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({ "listening": true, "registered": handle.registered, "binds": binds })
+        );
+    } else {
+        println!("hotkey listener active ({}/{} registered)", handle.registered, specs.len());
+    }
+
+    let deadline = if duration_ms > 0 {
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(duration_ms))
+    } else {
+        None
+    };
+
+    loop {
+        if let Some(dl) = deadline {
+            if std::time::Instant::now() >= dl {
+                break;
+            }
+        }
+        let slice = deadline
+            .map(|dl| {
+                dl.saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(100))
+            })
+            .unwrap_or_else(|| std::time::Duration::from_millis(100));
+
+        if let Ok(id) = rx.recv_timeout(slice) {
+            if let Some((chord, act)) = actions.get((id - 1) as usize) {
+                let req = match act.to_ascii_lowercase().as_str() {
+                    "prompt" => Request::Prompt {
+                        header: format!("winctl prompt ({chord})"),
+                        initial: String::new(),
+                        at_cursor: false,
+                        timeout_ms: 0,
+                        attachment: None,
+                        handler: handler.map(String::from),
+                        hud,
+                    },
+                    "sketch" => Request::Sketch {
+                        out: std::env::temp_dir()
+                            .join(format!("winctl_sketch_{}.png", winctl_core::logging::now_ms()))
+                            .to_string_lossy()
+                            .to_string(),
+                        full_screen: false,
+                        padding: 48,
+                        timeout_ms: 0,
+                        handler: handler.map(String::from),
+                        hud,
+                    },
+                    "snip" => Request::Snip {
+                        out: std::env::temp_dir()
+                            .join(format!("winctl_snip_{}.png", winctl_core::logging::now_ms()))
+                            .to_string_lossy()
+                            .to_string(),
+                        timeout_ms: 0,
+                        chain_prompt: false,
+                        handler: handler.map(String::from),
+                        hud,
+                    },
+                    "pick" => Request::Pick {
+                        copy: true,
+                        timeout_ms: 0,
+                    },
+                    other => Request::RegistryRun {
+                        name: other.to_string(),
+                        args: Vec::new(),
+                        passkey: None,
+                    },
+                };
+                if let Ok(resp) = exec_req(cli, pipe, req) {
+                    println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+                }
+            }
+        }
+    }
+
+    handle.stop();
+    Ok(())
 }
 
 fn handle_policy(cli: &Cli, pipe: &str, action: &PolicyCmd) -> Result<(), WinCtlError> {

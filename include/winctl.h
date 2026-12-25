@@ -204,6 +204,47 @@ WINCTL_API winctl_status_t winctl_auth_unlock(
 
 WINCTL_API winctl_status_t winctl_auth_lock(winctl_ctx_t* ctx);
 
+/* Native anywhere overlays (zero browser/WebView) */
+WINCTL_API winctl_status_t winctl_prompt_open(
+    winctl_ctx_t* ctx,
+    const char* header_utf8,
+    const char* initial_utf8,
+    int at_cursor,
+    uint32_t timeout_ms,
+    char** out_json_utf8
+);
+
+WINCTL_API winctl_status_t winctl_sketch_open(
+    winctl_ctx_t* ctx,
+    const char* out_path_utf8,
+    int full_screen,
+    uint32_t timeout_ms,
+    char** out_json_utf8
+);
+
+WINCTL_API winctl_status_t winctl_snip_open(
+    winctl_ctx_t* ctx,
+    const char* out_path_utf8,
+    uint32_t timeout_ms,
+    char** out_json_utf8
+);
+
+WINCTL_API winctl_status_t winctl_pick_open(
+    winctl_ctx_t* ctx,
+    int copy_hex,
+    uint32_t timeout_ms,
+    char** out_json_utf8
+);
+
+WINCTL_API winctl_status_t winctl_hud_show(
+    winctl_ctx_t* ctx,
+    const char* title_utf8,
+    const char* text_utf8,
+    uint32_t ttl_ms,
+    int32_t x,
+    int32_t y
+);
+
 #ifdef __cplusplus
 }
 #endif

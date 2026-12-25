@@ -7,6 +7,7 @@ pub mod events;
 pub mod hardware;
 pub mod input;
 pub mod logging;
+pub mod overlay;
 pub mod policy;
 pub mod protocol;
 pub mod registry;

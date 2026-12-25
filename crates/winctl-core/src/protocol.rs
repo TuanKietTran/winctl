@@ -669,6 +669,64 @@ pub enum Request {
         #[serde(default)]
         passkey: Option<String>,
     },
+    /* --- Native Anywhere Overlays (Prompt, Sketch, Snip, Pick, HUD) --- */
+    Prompt {
+        #[serde(default)]
+        header: String,
+        #[serde(default)]
+        initial: String,
+        #[serde(default)]
+        at_cursor: bool,
+        #[serde(default)]
+        timeout_ms: u32,
+        #[serde(default)]
+        attachment: Option<String>,
+        #[serde(default)]
+        handler: Option<String>,
+        #[serde(default)]
+        hud: bool,
+    },
+    Sketch {
+        out: String,
+        #[serde(default)]
+        full_screen: bool,
+        #[serde(default = "default_sketch_pad")]
+        padding: i32,
+        #[serde(default)]
+        timeout_ms: u32,
+        #[serde(default)]
+        handler: Option<String>,
+        #[serde(default)]
+        hud: bool,
+    },
+    Snip {
+        out: String,
+        #[serde(default)]
+        timeout_ms: u32,
+        #[serde(default)]
+        chain_prompt: bool,
+        #[serde(default)]
+        handler: Option<String>,
+        #[serde(default)]
+        hud: bool,
+    },
+    Pick {
+        #[serde(default = "default_true")]
+        copy: bool,
+        #[serde(default)]
+        timeout_ms: u32,
+    },
+    Hud {
+        #[serde(default)]
+        title: String,
+        text: String,
+        #[serde(default = "default_hud_ttl")]
+        ttl_ms: u32,
+        #[serde(default = "default_neg_one")]
+        x: i32,
+        #[serde(default = "default_neg_one")]
+        y: i32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -721,4 +779,13 @@ fn default_timeout_ms() -> u64 {
 }
 fn default_lease_secs() -> u64 {
     300
+}
+fn default_sketch_pad() -> i32 {
+    48
+}
+fn default_hud_ttl() -> u32 {
+    4500
+}
+fn default_neg_one() -> i32 {
+    -1
 }

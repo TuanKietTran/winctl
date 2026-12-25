@@ -17,6 +17,7 @@ use crate::input::{
     foreground_scroll, foreground_type_unicode,
 };
 use crate::logging::{append_audit, log_file_path};
+use crate::overlay;
 use crate::policy;
 use crate::protocol::{
     ActionResult, BatchResult, BatchStepResult, DoctorReport, EventKind, InputMode, MouseButton,
@@ -451,6 +452,65 @@ impl Engine {
                     .require_authorized("policy_import", passkey.as_deref())?;
                 Ok(serde_json::to_value(policy::import_policy(&json)?).unwrap())
             }
+            /* --- Native Anywhere Overlays --- */
+            Request::Prompt {
+                header,
+                initial,
+                at_cursor,
+                timeout_ms,
+                attachment,
+                handler,
+                hud,
+            } => Ok(serde_json::to_value(overlay::run_prompt(
+                &header,
+                &initial,
+                at_cursor,
+                timeout_ms,
+                attachment,
+                handler.as_deref(),
+                hud,
+            )?)
+            .unwrap()),
+            Request::Sketch {
+                out,
+                full_screen,
+                padding,
+                timeout_ms,
+                handler,
+                hud,
+            } => Ok(serde_json::to_value(overlay::run_sketch(
+                &out,
+                full_screen,
+                padding,
+                timeout_ms,
+                handler.as_deref(),
+                hud,
+            )?)
+            .unwrap()),
+            Request::Snip {
+                out,
+                timeout_ms,
+                chain_prompt,
+                handler,
+                hud,
+            } => Ok(serde_json::to_value(overlay::run_snip(
+                &out,
+                timeout_ms,
+                chain_prompt,
+                handler.as_deref(),
+                hud,
+            )?)
+            .unwrap()),
+            Request::Pick { copy, timeout_ms } => {
+                Ok(serde_json::to_value(overlay::run_pick(copy, timeout_ms)?).unwrap())
+            }
+            Request::Hud {
+                title,
+                text,
+                ttl_ms,
+                x,
+                y,
+            } => Ok(serde_json::to_value(overlay::show_hud(&title, &text, ttl_ms, x, y)?).unwrap()),
         }
     }
 
@@ -929,5 +989,10 @@ pub fn request_op_name(req: &Request) -> &'static str {
         Request::PolicyReset { .. } => "policy_reset",
         Request::PolicyExport { .. } => "policy_export",
         Request::PolicyImport { .. } => "policy_import",
+        Request::Prompt { .. } => "prompt",
+        Request::Sketch { .. } => "sketch",
+        Request::Snip { .. } => "snip",
+        Request::Pick { .. } => "pick",
+        Request::Hud { .. } => "hud",
     }
 }

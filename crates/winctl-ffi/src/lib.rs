@@ -549,3 +549,130 @@ pub extern "C" fn winctl_auth_lock(ctx: *mut WinctlCtx) -> c_int {
     let ctx = unsafe { &*ctx };
     exec_and_return(ctx, Request::AuthLock, ptr::null_mut())
 }
+
+#[no_mangle]
+pub extern "C" fn winctl_prompt_open(
+    ctx: *mut WinctlCtx,
+    header_utf8: *const c_char,
+    initial_utf8: *const c_char,
+    at_cursor: c_int,
+    timeout_ms: u32,
+    out_json_utf8: *mut *mut c_char,
+) -> c_int {
+    if ctx.is_null() {
+        return ErrorCode::InvalidInput.as_abi_status();
+    }
+    let ctx = unsafe { &*ctx };
+    exec_and_return(
+        ctx,
+        Request::Prompt {
+            header: cstr_opt(header_utf8).unwrap_or_else(|| "winctl prompt".to_string()),
+            initial: cstr_opt(initial_utf8).unwrap_or_default(),
+            at_cursor: at_cursor != 0,
+            timeout_ms,
+            attachment: None,
+            handler: None,
+            hud: false,
+        },
+        out_json_utf8,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn winctl_sketch_open(
+    ctx: *mut WinctlCtx,
+    out_path_utf8: *const c_char,
+    full_screen: c_int,
+    timeout_ms: u32,
+    out_json_utf8: *mut *mut c_char,
+) -> c_int {
+    if ctx.is_null() {
+        return ErrorCode::InvalidInput.as_abi_status();
+    }
+    let ctx = unsafe { &*ctx };
+    let out = cstr_opt(out_path_utf8).unwrap_or_else(|| "sketch.png".to_string());
+    exec_and_return(
+        ctx,
+        Request::Sketch {
+            out,
+            full_screen: full_screen != 0,
+            padding: 48,
+            timeout_ms,
+            handler: None,
+            hud: false,
+        },
+        out_json_utf8,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn winctl_snip_open(
+    ctx: *mut WinctlCtx,
+    out_path_utf8: *const c_char,
+    timeout_ms: u32,
+    out_json_utf8: *mut *mut c_char,
+) -> c_int {
+    if ctx.is_null() {
+        return ErrorCode::InvalidInput.as_abi_status();
+    }
+    let ctx = unsafe { &*ctx };
+    let out = cstr_opt(out_path_utf8).unwrap_or_else(|| "snip.png".to_string());
+    exec_and_return(
+        ctx,
+        Request::Snip {
+            out,
+            timeout_ms,
+            chain_prompt: false,
+            handler: None,
+            hud: false,
+        },
+        out_json_utf8,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn winctl_pick_open(
+    ctx: *mut WinctlCtx,
+    copy_hex: c_int,
+    timeout_ms: u32,
+    out_json_utf8: *mut *mut c_char,
+) -> c_int {
+    if ctx.is_null() {
+        return ErrorCode::InvalidInput.as_abi_status();
+    }
+    let ctx = unsafe { &*ctx };
+    exec_and_return(
+        ctx,
+        Request::Pick {
+            copy: copy_hex != 0,
+            timeout_ms,
+        },
+        out_json_utf8,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn winctl_hud_show(
+    ctx: *mut WinctlCtx,
+    title_utf8: *const c_char,
+    text_utf8: *const c_char,
+    ttl_ms: u32,
+    x: i32,
+    y: i32,
+) -> c_int {
+    if ctx.is_null() {
+        return ErrorCode::InvalidInput.as_abi_status();
+    }
+    let ctx = unsafe { &*ctx };
+    exec_and_return(
+        ctx,
+        Request::Hud {
+            title: cstr_opt(title_utf8).unwrap_or_else(|| "winctl".to_string()),
+            text: cstr_opt(text_utf8).unwrap_or_default(),
+            ttl_ms: if ttl_ms == 0 { 4500 } else { ttl_ms },
+            x,
+            y,
+        },
+        ptr::null_mut(),
+    )
+}
