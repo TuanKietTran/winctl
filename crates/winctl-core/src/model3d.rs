@@ -123,9 +123,19 @@ enum BoneRole {
     RibbonR(u8),
     HairSideL(u8),
     HairSideR(u8),
+    HairBangs,
+    HairBack(u8),
+    Skirt(u8),
     Mantle(u8),
     ThighL,
     ThighR,
+    AnkleL,
+    AnkleR,
+    EyeL,
+    EyeR,
+    CheekL,
+    CheekR,
+    Chin,
 }
 
 #[derive(Clone, Copy)]
@@ -385,7 +395,13 @@ fn find_shadow_png(diff_path: &Path) -> Option<PathBuf> {
 
 fn classify_bone(name: &str) -> BoneRole {
     let n = name.to_ascii_lowercase();
-    if n.contains("handle") || n.ends_with("_end") || n.contains("ik") || n.contains("pole") || n.contains("target") {
+    if n.contains("handle")
+        || n.ends_with("_end")
+        || n.contains("ik")
+        || n.contains("pole")
+        || n.contains("target")
+        || n.contains("locator")
+    {
         return BoneRole::None;
     }
     let last_digit = n
@@ -412,6 +428,11 @@ fn classify_bone(name: &str) -> BoneRole {
         "wrist_r" => BoneRole::WristR,
         "thigh_l" => BoneRole::ThighL,
         "thigh_r" => BoneRole::ThighR,
+        "ankle_l" => BoneRole::AnkleL,
+        "ankle_r" => BoneRole::AnkleR,
+        "cheek_l" => BoneRole::CheekL,
+        "cheek_r" => BoneRole::CheekR,
+        "chin" => BoneRole::Chin,
         _ => {
             if n.contains("sleeve_l") {
                 BoneRole::SleeveL
@@ -427,12 +448,22 @@ fn classify_bone(name: &str) -> BoneRole {
                 BoneRole::RibbonL(last_digit)
             } else if n.contains("ribbon") && n.contains("_r") {
                 BoneRole::RibbonR(last_digit)
+            } else if n.contains("hair0") {
+                BoneRole::HairBangs
             } else if n.contains("hair2") && n.contains("_l") {
                 BoneRole::HairSideL(last_digit)
             } else if n.contains("hair2") && n.contains("_r") {
                 BoneRole::HairSideR(last_digit)
+            } else if n.contains("hair4") {
+                BoneRole::HairBack(last_digit)
+            } else if n.contains("mskirt") {
+                BoneRole::Skirt(last_digit)
             } else if n.contains("mantle") {
                 BoneRole::Mantle(last_digit)
+            } else if (n.starts_with("eye_") || n.starts_with("eyelash")) && n.ends_with("_l") {
+                BoneRole::EyeL
+            } else if (n.starts_with("eye_") || n.starts_with("eyelash")) && n.ends_with("_r") {
+                BoneRole::EyeR
             } else {
                 BoneRole::None
             }
@@ -746,64 +777,123 @@ impl Scene3D {
 
         let mut verts = Vec::new();
         let mut tris = Vec::new();
-        for mesh in doc.meshes() {
-            for prim in mesh.primitives() {
-                let reader = prim.reader(|b| Some(&buffers[b.index()]));
-                let Some(pos_it) = reader.read_positions() else {
-                    continue;
-                };
-                let positions: Vec<[f32; 3]> = pos_it.collect();
-                let normals: Vec<[f32; 3]> = reader
-                    .read_normals()
-                    .map(|it| it.collect())
-                    .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; positions.len()]);
-                let uvs: Vec<[f32; 2]> = reader
-                    .read_tex_coords(0)
-                    .map(|tc| tc.into_f32().collect())
-                    .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
-                let indices: Vec<usize> = reader
-                    .read_indices()
-                    .map(|idx| idx.into_u32().map(|i| i as usize).collect())
-                    .unwrap_or_else(|| (0..positions.len()).collect());
 
-                let mat = prim.material();
-                let pbr = mat.pbr_metallic_roughness();
-                let diff_tex = pbr
-                    .base_color_texture()
-                    .map(|info| info.texture().source().index() + 1)
-                    .filter(|&i| i < textures.len())
-                    .unwrap_or(0);
-                let cf = pbr.base_color_factor();
-                let base_color = [
-                    (cf[0].clamp(0.0, 1.0) * 255.0) as u8,
-                    (cf[1].clamp(0.0, 1.0) * 255.0) as u8,
-                    (cf[2].clamp(0.0, 1.0) * 255.0) as u8,
-                    (cf[3].clamp(0.0, 1.0) * 255.0) as u8,
-                ];
+        fn mat4_mul_col(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+            let mut r = [[0.0f32; 4]; 4];
+            for c in 0..4 {
+                for row in 0..4 {
+                    r[c][row] = a[0][row] * b[c][0]
+                        + a[1][row] * b[c][1]
+                        + a[2][row] * b[c][2]
+                        + a[3][row] * b[c][3];
+                }
+            }
+            r
+        }
+        fn xform_pt(m: &[[f32; 4]; 4], p: [f32; 3]) -> [f32; 3] {
+            [
+                m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+                m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+                m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+            ]
+        }
+        fn xform_dir(m: &[[f32; 4]; 4], d: [f32; 3]) -> [f32; 3] {
+            let x = m[0][0] * d[0] + m[1][0] * d[1] + m[2][0] * d[2];
+            let y = m[0][1] * d[0] + m[1][1] * d[1] + m[2][1] * d[2];
+            let z = m[0][2] * d[0] + m[1][2] * d[1] + m[2][2] * d[2];
+            let l = (x * x + y * y + z * z).sqrt().max(1e-6);
+            [x / l, y / l, z / l]
+        }
 
-                let base_v = verts.len() as u32;
-                for i in 0..positions.len() {
-                    verts.push(SkinnedVertex {
-                        pos: positions[i],
-                        norm: normals[i],
-                        uv: uvs[i],
-                        bones: [0; 4],
-                        weights: [0.0; 4],
-                    });
+        fn visit_node(
+            node: gltf::Node,
+            parent_m: [[f32; 4]; 4],
+            buffers: &[gltf::buffer::Data],
+            textures_len: usize,
+            verts: &mut Vec<SkinnedVertex>,
+            tris: &mut Vec<TriIdx>,
+        ) {
+            let local_m = node.transform().matrix();
+            let world_m = mat4_mul_col(parent_m, local_m);
+            if let Some(mesh) = node.mesh() {
+                for prim in mesh.primitives() {
+                    let reader = prim.reader(|b| Some(&buffers[b.index()]));
+                    let Some(pos_it) = reader.read_positions() else {
+                        continue;
+                    };
+                    let positions: Vec<[f32; 3]> = pos_it.collect();
+                    let normals: Vec<[f32; 3]> = reader
+                        .read_normals()
+                        .map(|it| it.collect())
+                        .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; positions.len()]);
+                    let uvs: Vec<[f32; 2]> = reader
+                        .read_tex_coords(0)
+                        .map(|tc| tc.into_f32().collect())
+                        .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
+                    let indices: Vec<usize> = reader
+                        .read_indices()
+                        .map(|idx| idx.into_u32().map(|i| i as usize).collect())
+                        .unwrap_or_else(|| (0..positions.len()).collect());
+
+                    let mat = prim.material();
+                    let mat_name = mat.name().unwrap_or("").to_ascii_lowercase();
+                    if mat_name.contains("outline") {
+                        continue;
+                    }
+                    let is_face_or_eye = mat_name.contains("face") || mat_name.contains("eye");
+                    let pbr = mat.pbr_metallic_roughness();
+                    let diff_tex = pbr
+                        .base_color_texture()
+                        .map(|info| info.texture().source().index() + 1)
+                        .filter(|&i| i < textures_len)
+                        .unwrap_or(0);
+                    let cf = pbr.base_color_factor();
+                    let base_color = [
+                        (cf[0].clamp(0.0, 1.0) * 255.0) as u8,
+                        (cf[1].clamp(0.0, 1.0) * 255.0) as u8,
+                        (cf[2].clamp(0.0, 1.0) * 255.0) as u8,
+                        (cf[3].clamp(0.0, 1.0) * 255.0) as u8,
+                    ];
+
+                    let base_v = verts.len() as u32;
+                    for i in 0..positions.len() {
+                        verts.push(SkinnedVertex {
+                            pos: xform_pt(&world_m, positions[i]),
+                            norm: xform_dir(&world_m, normals[i]),
+                            uv: uvs[i],
+                            bones: [0; 4],
+                            weights: [0.0; 4],
+                        });
+                    }
+                    for chunk in indices.chunks_exact(3) {
+                        tris.push(TriIdx {
+                            i: [
+                                base_v + chunk[0] as u32,
+                                base_v + chunk[1] as u32,
+                                base_v + chunk[2] as u32,
+                            ],
+                            diff_tex,
+                            shad_tex: None,
+                            base_color,
+                            is_face_or_eye,
+                        });
+                    }
                 }
-                for chunk in indices.chunks_exact(3) {
-                    tris.push(TriIdx {
-                        i: [
-                            base_v + chunk[0] as u32,
-                            base_v + chunk[1] as u32,
-                            base_v + chunk[2] as u32,
-                        ],
-                        diff_tex,
-                        shad_tex: None,
-                        base_color,
-                        is_face_or_eye: false,
-                    });
-                }
+            }
+            for child in node.children() {
+                visit_node(child, world_m, buffers, textures_len, verts, tris);
+            }
+        }
+
+        let ident = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
+            for root in scene.nodes() {
+                visit_node(root, ident, &buffers, textures.len(), &mut verts, &mut tris);
             }
         }
 
@@ -825,9 +915,9 @@ impl Scene3D {
                 self.radius = h * 0.53;
             }
             FormMode::Chibi => {
-                // True ~2.2-head Uma Musume mini/chibi framing (compact legs+torso, plump big head)
-                self.center = [cx, self.bounds_min[1] + h * 0.50, cz];
-                self.radius = h * 0.42;
+                // Un-squished spherical chibi framing (generous headroom for tall beret + ears)
+                self.center = [cx, self.bounds_min[1] + h * 0.49, cz];
+                self.radius = h * 0.41;
             }
             FormMode::Bust => {
                 self.center = [cx, self.bounds_min[1] + h * 0.77, cz];
@@ -913,36 +1003,81 @@ impl Scene3D {
             (self.bounds_min[2] + self.bounds_max[2]) * 0.5,
         ];
 
+        // Compute average pivot of left/right eye clusters for clean uniform chibi eye enlargement
+        let mut eye_l_sum = [0.0f32; 3];
+        let mut eye_l_cnt = 0.0f32;
+        let mut eye_r_sum = [0.0f32; 3];
+        let mut eye_r_cnt = 0.0f32;
+        if chibi {
+            for b in &self.bones {
+                match b.role {
+                    BoneRole::EyeL => {
+                        eye_l_sum[0] += b.pivot[0];
+                        eye_l_sum[1] += b.pivot[1];
+                        eye_l_sum[2] += b.pivot[2];
+                        eye_l_cnt += 1.0;
+                    }
+                    BoneRole::EyeR => {
+                        eye_r_sum[0] += b.pivot[0];
+                        eye_r_sum[1] += b.pivot[1];
+                        eye_r_sum[2] += b.pivot[2];
+                        eye_r_cnt += 1.0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let eye_l_center = if eye_l_cnt > 0.0 {
+            [eye_l_sum[0] / eye_l_cnt, eye_l_sum[1] / eye_l_cnt, eye_l_sum[2] / eye_l_cnt]
+        } else {
+            [0.0; 3]
+        };
+        let eye_r_center = if eye_r_cnt > 0.0 {
+            [eye_r_sum[0] / eye_r_cnt, eye_r_sum[1] / eye_r_cnt, eye_r_sum[2] / eye_r_cnt]
+        } else {
+            [0.0; 3]
+        };
+
         for i in 0..self.bones.len() {
             let b = self.bones[i];
             let s = b.side_sign; // +1 for +X side, -1 for -X side
 
             let (rx, ry, rz) = match b.role {
-                BoneRole::None | BoneRole::Hip => (0.0, 0.0, 0.0),
+                BoneRole::None
+                | BoneRole::Hip
+                | BoneRole::EyeL
+                | BoneRole::EyeR
+                | BoneRole::CheekL
+                | BoneRole::CheekR
+                | BoneRole::Chin
+                | BoneRole::AnkleL
+                | BoneRole::AnkleR
+                | BoneRole::Skirt(_) => (0.0, 0.0, 0.0),
                 BoneRole::Waist => (0.0, sway * 0.04, sway * 0.02),
                 BoneRole::Spine => (breath * 0.02, sway * 0.03, sway * 0.015),
                 BoneRole::Chest => (breath * 0.03, 0.0, -sway * 0.015),
                 BoneRole::Neck => (-breath * 0.02, sway * 0.05, -sway * 0.03),
                 BoneRole::Head => {
-                    let boost = if chibi { 1.35 } else { 1.0 };
+                    let boost = if chibi { 1.15 } else { 1.0 };
                     (
-                        -0.03 + (t * 1.1).sin() * 0.035 * boost,
-                        (t * 0.7).sin() * 0.11 * boost,
-                        (t * 0.55).sin() * 0.065 * boost,
+                        -0.02 + (t * 1.1).sin() * 0.025 * boost,
+                        (t * 0.7).sin() * 0.09 * boost,
+                        (t * 0.55).sin() * 0.05 * boost,
                     )
                 }
                 // Relax shoulders down naturally
-                BoneRole::ShoulderL | BoneRole::ShoulderR => (0.0, 0.0, -s * 0.13),
-                // Drop arms naturally out of T-pose to relaxed A-pose + gentle idle sway
+                BoneRole::ShoulderL | BoneRole::ShoulderR => (0.0, 0.0, -s * 0.10),
+                // In Chibi mode: cute outward mini A-pose (sleeves & hands clearly visible like #1!);
+                // in Full mode: relaxed arms at sides
                 BoneRole::ArmL | BoneRole::ArmR => {
-                    let arm_drop = if chibi { 0.92 } else { 1.06 } + breath * 0.035;
-                    let arm_fwd = 0.14 + sway * 0.03;
-                    (0.04, -s * arm_fwd, -s * arm_drop)
+                    let arm_drop = if chibi { 0.56 } else { 1.06 } + breath * 0.03;
+                    let arm_fwd = if chibi { 0.04 } else { 0.14 } + sway * 0.03;
+                    (0.02, -s * arm_fwd, -s * arm_drop)
                 }
-                // Soft natural elbow bend forward & slightly inward
+                // Soft natural elbow bend
                 BoneRole::ElbowL | BoneRole::ElbowR => {
-                    let bend = 0.44 + (t * 1.4).sin() * 0.05;
-                    (0.05, -s * bend, -s * 0.10)
+                    let bend = if chibi { 0.12 } else { 0.44 } + (t * 1.4).sin() * 0.03;
+                    (0.03, -s * bend, -s * (if chibi { 0.02 } else { 0.10 }))
                 }
                 BoneRole::WristL | BoneRole::WristR => (0.0, -s * 0.08, s * 0.12),
                 BoneRole::SleeveL | BoneRole::SleeveR => (0.0, 0.0, s * (0.06 + sway * 0.03)),
@@ -970,16 +1105,27 @@ impl Scene3D {
                     let p = t * 1.9 - k as f32 * 0.4;
                     (0.04 + p.sin() * 0.05, 0.0, p.cos() * 0.06)
                 }
+                BoneRole::HairBangs => {
+                    if chibi {
+                        (-0.10, 0.0, 0.0)
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    }
+                }
                 BoneRole::HairSideL(k) | BoneRole::HairSideR(k) => {
                     let p = t * 1.5 - k as f32 * 0.35;
-                    (0.02 + p.sin() * 0.03, 0.0, p.cos() * 0.035)
+                    (0.02 + p.sin() * 0.03, 0.0, p.cos() * 0.025)
+                }
+                BoneRole::HairBack(k) => {
+                    let p = t * 1.3 - k as f32 * 0.35;
+                    (0.02 + p.sin() * 0.025, 0.0, p.cos() * 0.02)
                 }
                 BoneRole::Mantle(k) => {
                     let p = t * 1.4 - k as f32 * 0.35;
                     (0.03 + p.sin() * 0.035, 0.0, tail_wave * 0.015)
                 }
                 // Slight natural leg stance (less stiff than rigid parallel feet)
-                BoneRole::ThighL | BoneRole::ThighR => (0.0, 0.0, s * 0.035),
+                BoneRole::ThighL | BoneRole::ThighR => (0.0, 0.0, s * (if chibi { 0.015 } else { 0.035 })),
             };
 
             let mut local = if rx == 0.0 && ry == 0.0 && rz == 0.0 {
@@ -988,41 +1134,90 @@ impl Scene3D {
                 Mat34::from_euler_pivot(b.pivot, rx, ry, rz)
             };
 
-            // True ~2.2-head Uma Musume mini/chibi skeletal proportions:
-            // stubby legs + compact torso + short cute arms + plump oversized head
+            // Official #1 Uma Musume mini/chibi proportions:
+            // Hair stops at chin/collar (revealing full white blouse + bow + corset!),
+            // slender compact bell skirt narrower than head, tiny tapered boots, big round sparkly eyes!
             if chibi {
                 match b.role {
                     BoneRole::Hip => {
-                        let sc = Mat34::from_scale_pivot(feet_pivot, 1.06, 0.72, 1.06);
+                        let sc = Mat34::from_scale_pivot(feet_pivot, 0.65, 0.58, 0.65);
                         local = sc.mul(&local);
                     }
+                    BoneRole::Skirt(0) => {
+                        // Compact bell skirt ~60% of head+hair width (exact #1 silhouette)
+                        let sc = Mat34::from_scale_pivot(b.pivot, 0.72, 0.86, 0.72);
+                        local = local.mul(&sc);
+                    }
                     BoneRole::ThighL | BoneRole::ThighR => {
-                        let sc = Mat34::from_scale_pivot(b.pivot, 1.14, 0.70, 1.14);
+                        let sc = Mat34::from_scale_pivot(b.pivot, 0.72, 0.54, 0.72);
+                        local = local.mul(&sc);
+                    }
+                    BoneRole::AnkleL | BoneRole::AnkleR => {
+                        // Taper tiny chibi boots cleanly at the feet
+                        let sc = Mat34::from_scale_pivot(b.pivot, 0.74, 0.86, 0.74);
                         local = local.mul(&sc);
                     }
                     BoneRole::Waist => {
-                        let sc = Mat34::from_scale_pivot(b.pivot, 1.06, 0.80, 1.06);
+                        let sc = Mat34::from_scale_pivot(b.pivot, 0.94, 0.82, 0.94);
                         local = local.mul(&sc);
                     }
                     BoneRole::ArmL | BoneRole::ArmR => {
-                        // In T-pose rest frame, arms extend along +/-X -> shorten length, keep sleeves puffy
-                        let sc = Mat34::from_scale_pivot(b.pivot, 0.72, 1.06, 1.06);
+                        // Cute short mini sleeves & hands clearly visible at sides
+                        let sc = Mat34::from_scale_pivot(b.pivot, 0.64, 0.86, 0.86);
                         local = local.mul(&sc);
                     }
                     BoneRole::Neck => {
-                        // Shorten adult neck and gently tuck big head closer to shoulders
-                        let sc = Mat34::from_scale_pivot(b.pivot, 0.96, 0.65, 0.96);
+                        let sc = Mat34::from_scale_pivot(b.pivot, 0.78, 0.76, 0.78);
                         local = local.mul(&sc);
                     }
                     BoneRole::Head => {
-                        // Parent accumulated scale: X/Z = 1.06*1.06*0.96 = 1.078, Y = 0.72*0.80*0.65 = 0.3744
-                        // Target plump cute chibi head: 1.82x wide, 1.66x tall, 1.72x deep
+                        // Parent accumulated scale: X/Z = 0.65*0.94*0.78 = 0.4766, Y = 0.58*0.82*0.76 = 0.3615
+                        // UNIFORM un-squished spherical chibi head (1.66w x 1.66h x 1.60d -> tall beret + tall ears + round face!)
                         let sc = Mat34::from_scale_pivot(
                             b.pivot,
-                            1.82 / 1.078,
-                            1.66 / 0.3744,
-                            1.72 / 1.078,
+                            1.66 / 0.4766,
+                            1.66 / 0.3615,
+                            1.60 / 0.4766,
                         );
+                        local = local.mul(&sc);
+                    }
+                    BoneRole::CheekL | BoneRole::CheekR => {
+                        // Subtle soft cheeks without vertical squish
+                        let sc = Mat34::from_scale_pivot(b.pivot, 1.12, 1.06, 1.08);
+                        local = local.mul(&sc);
+                    }
+                    BoneRole::Chin => {
+                        let sc = Mat34::from_scale_pivot(b.pivot, 1.08, 0.90, 1.02);
+                        local = local.mul(&sc);
+                    }
+                    BoneRole::HairSideL(0) | BoneRole::HairSideR(0) => {
+                        // Smooth collar-length curls (un-squished, hugging cheeks naturally like #1!)
+                        let sc = Mat34::from_scale_pivot(b.pivot, 1.00, 0.70, 0.96);
+                        local = local.mul(&sc);
+                    }
+                    BoneRole::HairBack(0) => {
+                        let sc = Mat34::from_scale_pivot(b.pivot, 1.00, 0.72, 0.96);
+                        local = local.mul(&sc);
+                    }
+                    BoneRole::EyeL if eye_l_cnt > 0.0 => {
+                        let sc = Mat34::from_scale_pivot(eye_l_center, 1.24, 1.32, 1.04);
+                        local = local.mul(&sc);
+                    }
+                    BoneRole::EyeR if eye_r_cnt > 0.0 => {
+                        let sc = Mat34::from_scale_pivot(eye_r_center, 1.24, 1.32, 1.04);
+                        local = local.mul(&sc);
+                    }
+                    BoneRole::Tail(0) => {
+                        // Keep tail tucked neatly between boots (doesn't poke below feet!)
+                        let sc = Mat34::from_scale_pivot(b.pivot, 0.84, 0.68, 0.84);
+                        local = local.mul(&sc);
+                    }
+                    BoneRole::RibbonL(0) | BoneRole::RibbonR(0) => {
+                        let sc = Mat34::from_scale_pivot(b.pivot, 0.72, 0.60, 0.72);
+                        local = local.mul(&sc);
+                    }
+                    BoneRole::Mantle(0) => {
+                        let sc = Mat34::from_scale_pivot(b.pivot, 0.76, 0.66, 0.76);
                         local = local.mul(&sc);
                     }
                     _ => {}
@@ -1088,25 +1283,30 @@ impl Scene3D {
             self.scratch.ss_rgba.fill([0u8; 4]);
         }
 
+        let sway_amp = if self.form == FormMode::Chibi { 0.14 } else { 0.24 };
         let yaw = match spin_mode % 3 {
-            0 => self.yaw_offset + (t * 0.65).sin() * 0.24, // gentle lively idle sway
-            1 => self.yaw_offset + t * 1.05,                 // 360 turntable spin
-            _ => self.yaw_offset,                            // steady front
+            0 => self.yaw_offset + (t * 0.65).sin() * sway_amp, // gentle lively idle sway
+            1 => self.yaw_offset + t * 1.05,                    // 360 turntable spin
+            _ => self.yaw_offset,                               // steady front
         };
-        let bob_amp = if self.form == FormMode::Chibi { 0.022 } else { 0.012 };
-        let bob = (t * (if self.form == FormMode::Chibi { 2.6 } else { 1.8 })).sin()
+        let bob_amp = if self.form == FormMode::Chibi { 0.020 } else { 0.012 };
+        let bob = (t * (if self.form == FormMode::Chibi { 2.5 } else { 1.8 })).sin()
             * (self.radius * bob_amp);
         let pitch: f32 = match self.form {
-            FormMode::Bust => -0.04,
-            FormMode::Chibi => -0.05,
-            FormMode::Full => -0.06,
+            FormMode::Bust => -0.02,
+            FormMode::Chibi => 0.03, // eye-level slight upward portrait angle -> round chin & soft cheeks
+            FormMode::Full => -0.05,
         };
 
         let (sy, cy) = yaw.sin_cos();
         let (sp, cp) = pitch.sin_cos();
 
-        let cam_dist = self.radius * 3.15;
-        let fov_scale = (ss_h as f32) * 1.38;
+        // Telephoto portrait projection in Chibi mode removes wide-angle nose/forehead foreshortening
+        let (cam_dist, fov_scale) = if self.form == FormMode::Chibi {
+            (self.radius * 5.2, (ss_h as f32) * 2.28)
+        } else {
+            (self.radius * 3.15, (ss_h as f32) * 1.38)
+        };
         let half_w = ss_w as f32 * 0.5;
         let half_h = ss_h as f32
             * match self.form {
