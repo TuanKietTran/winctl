@@ -12,7 +12,7 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, INVA
 use windows::Win32::Storage::FileSystem::{FlushFileBuffers, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{
     CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
@@ -302,7 +302,20 @@ fn write_json_line<T: serde::Serialize>(file: &mut std::fs::File, val: &T) -> st
 
 pub fn connect_pipe(pipe_name: &str) -> std::io::Result<std::fs::File> {
     let pipe = normalize_pipe_name(pipe_name);
-    OpenOptions::new().read(true).write(true).open(&pipe)
+    let wide = to_wide_null(&pipe);
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match OpenOptions::new().read(true).write(true).open(&pipe) {
+            Ok(f) => return Ok(f),
+            Err(e) if e.raw_os_error() == Some(231) && Instant::now() < deadline => {
+                // ERROR_PIPE_BUSY: wait for the next CreateNamedPipeW instance
+                unsafe {
+                    let _ = WaitNamedPipeW(PCWSTR(wide.as_ptr()), 200);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 pub fn is_daemon_running(pipe_name: &str) -> bool {
@@ -363,11 +376,6 @@ pub fn connect_or_spawn(pipe_name: &str, idle_secs: u64) -> Result<std::fs::File
     Err(WinCtlError::ipc(format!(
         "timed out waiting for daemon on {pipe}"
     )))
-}
-
-pub fn ensure_daemon(pipe_name: &str, idle_secs: u64) -> Result<()> {
-    let _f = connect_or_spawn(pipe_name, idle_secs)?;
-    Ok(())
 }
 
 pub fn send_request_existing(pipe_name: &str, req: &Request) -> Result<Response> {

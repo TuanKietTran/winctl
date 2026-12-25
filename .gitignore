@@ -1,4 +1,5 @@
 /target
+/demo_out
 Cargo.lock
 *.png
 *.log

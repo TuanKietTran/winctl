@@ -91,6 +91,7 @@ struct WorkerState {
     cache_req: IUIAutomationCacheRequest,
     init_ms: u64,
     seq: u64,
+    next_ref: usize,
     refs: HashMap<String, LiveRef>,
     last_snapshots: HashMap<u64, Snapshot>,
 }
@@ -152,6 +153,7 @@ impl UiaWorker {
             cache_req,
             init_ms: start.elapsed().as_millis() as u64,
             seq: 0,
+            next_ref: 1,
             refs: HashMap::new(),
             last_snapshots: HashMap::new(),
         })
@@ -366,7 +368,9 @@ unsafe fn take_snapshot(
     let mut live_entries: Vec<(String, ElementInfo, IUIAutomationElement)> = Vec::new();
     let mut total_nodes = 0usize;
     let mut truncated = false;
-    let mut next_ref = 1usize;
+    if state.next_ref > 50_000 {
+        state.next_ref = 1;
+    }
 
     walk_cached(
         &root,
@@ -376,7 +380,7 @@ unsafe fn take_snapshot(
         interactive,
         &mut total_nodes,
         &mut truncated,
-        &mut next_ref,
+        &mut state.next_ref,
         &mut elements,
         &mut live_entries,
     );

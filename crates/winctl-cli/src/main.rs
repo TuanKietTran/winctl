@@ -382,9 +382,8 @@ fn run(cli: Cli, pipe: &str) -> Result<(), WinCtlError> {
         Cmd::Daemon { action } => match action {
             DaemonCmd::Run => daemon::run_daemon(pipe, cli.idle_secs),
             DaemonCmd::Start => {
-                daemon::ensure_daemon(pipe, cli.idle_secs)?;
                 let st: DaemonStatus =
-                    unwrap_data(daemon::send_request_existing(pipe, &Request::Status)?)?;
+                    unwrap_data(daemon::send_request(pipe, &Request::Status, cli.idle_secs)?)?;
                 if cli.json {
                     println!("{}", serde_json::to_string(&st).unwrap());
                 } else {

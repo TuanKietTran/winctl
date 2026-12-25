@@ -25,6 +25,7 @@ pub struct CdpRef {
 #[derive(Default)]
 pub struct CdpStore {
     seq: u64,
+    next_ref: usize,
     refs: HashMap<String, CdpRef>,
     last_snapshots: HashMap<String, Snapshot>,
 }
@@ -209,7 +210,9 @@ pub fn cdp_snapshot(
 
     let mut elements = Vec::new();
     let mut truncated = false;
-    let mut next_ref = 1usize;
+    if store.next_ref == 0 || store.next_ref > 50_000 {
+        store.next_ref = 1;
+    }
 
     for node in &nodes {
         if node.get("ignored").and_then(Value::as_bool).unwrap_or(false) {
@@ -260,8 +263,8 @@ pub fn cdp_snapshot(
             break;
         }
 
-        let id = format!("c{next_ref}");
-        next_ref += 1;
+        let id = format!("c{}", store.next_ref);
+        store.next_ref += 1;
         let info = ElementInfo {
             id: id.clone(),
             role: role.clone(),
