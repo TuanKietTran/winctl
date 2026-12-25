@@ -78,6 +78,9 @@ struct TriIdx {
     shad_tex: Option<usize>,
     base_color: [u8; 4],
     is_face_or_eye: bool,
+    alpha_blend: bool,
+    mul_blend: bool,
+    unlit: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -394,8 +397,26 @@ fn find_shadow_png(diff_path: &Path) -> Option<PathBuf> {
     None
 }
 
+fn strip_sketchfab_suffix(s: &str) -> &str {
+    // Sketchfab glTF exporter appends "_049" / "_0175" to bone names (e.g. "Arm_L_099" -> "Arm_L")
+    if let Some((head, tail)) = s.rsplit_once('_') {
+        if tail.starts_with('0') && tail.len() >= 2 && tail.bytes().all(|b| b.is_ascii_digit()) {
+            // Keep "_00", "_01", "_02", "_03" chain indices if head doesn't already end with a chain index
+            let head_has_num = head
+                .rsplit_once('_')
+                .map(|(_, t)| t.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(false);
+            if tail.len() >= 3 || !head.contains("sp_") || head_has_num {
+                return head;
+            }
+        }
+    }
+    s
+}
+
 fn classify_bone(name: &str) -> BoneRole {
-    let n = name.to_ascii_lowercase();
+    let raw = name.to_ascii_lowercase();
+    let n = strip_sketchfab_suffix(&raw).to_string();
     if n.contains("handle")
         || n.ends_with("_end")
         || n.contains("ik")
@@ -735,6 +756,9 @@ impl Scene3D {
                             shad_tex,
                             base_color: [255, 255, 255, 255],
                             is_face_or_eye,
+                            alpha_blend: false,
+                            mul_blend: false,
+                            unlit: false,
                         });
                     }
                 }
@@ -776,9 +800,6 @@ impl Scene3D {
             });
         }
 
-        let mut verts = Vec::new();
-        let mut tris = Vec::new();
-
         fn mat4_mul_col(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
             let mut r = [[0.0f32; 4]; 4];
             for c in 0..4 {
@@ -806,103 +827,221 @@ impl Scene3D {
             [x / l, y / l, z / l]
         }
 
-        fn visit_node(
-            node: gltf::Node,
-            parent_m: [[f32; 4]; 4],
-            buffers: &[gltf::buffer::Data],
-            textures_len: usize,
-            verts: &mut Vec<SkinnedVertex>,
-            tris: &mut Vec<TriIdx>,
-        ) {
-            let local_m = node.transform().matrix();
-            let world_m = mat4_mul_col(parent_m, local_m);
-            if let Some(mesh) = node.mesh() {
-                for prim in mesh.primitives() {
-                    let reader = prim.reader(|b| Some(&buffers[b.index()]));
-                    let Some(pos_it) = reader.read_positions() else {
-                        continue;
-                    };
-                    let positions: Vec<[f32; 3]> = pos_it.collect();
-                    let normals: Vec<[f32; 3]> = reader
-                        .read_normals()
-                        .map(|it| it.collect())
-                        .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; positions.len()]);
-                    let uvs: Vec<[f32; 2]> = reader
-                        .read_tex_coords(0)
-                        .map(|tc| tc.into_f32().collect())
-                        .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
-                    let indices: Vec<usize> = reader
-                        .read_indices()
-                        .map(|idx| idx.into_u32().map(|i| i as usize).collect())
-                        .unwrap_or_else(|| (0..positions.len()).collect());
-
-                    let mat = prim.material();
-                    let mat_name = mat.name().unwrap_or("").to_ascii_lowercase();
-                    if mat_name.contains("outline") {
-                        continue;
-                    }
-                    let is_face_or_eye = mat_name.contains("face") || mat_name.contains("eye");
-                    let pbr = mat.pbr_metallic_roughness();
-                    let diff_tex = pbr
-                        .base_color_texture()
-                        .map(|info| info.texture().source().index() + 1)
-                        .filter(|&i| i < textures_len)
-                        .unwrap_or(0);
-                    let cf = pbr.base_color_factor();
-                    let base_color = [
-                        (cf[0].clamp(0.0, 1.0) * 255.0) as u8,
-                        (cf[1].clamp(0.0, 1.0) * 255.0) as u8,
-                        (cf[2].clamp(0.0, 1.0) * 255.0) as u8,
-                        (cf[3].clamp(0.0, 1.0) * 255.0) as u8,
-                    ];
-
-                    let base_v = verts.len() as u32;
-                    for i in 0..positions.len() {
-                        verts.push(SkinnedVertex {
-                            pos: xform_pt(&world_m, positions[i]),
-                            norm: xform_dir(&world_m, normals[i]),
-                            uv: uvs[i],
-                            bones: [0; 4],
-                            weights: [0.0; 4],
-                        });
-                    }
-                    for chunk in indices.chunks_exact(3) {
-                        tris.push(TriIdx {
-                            i: [
-                                base_v + chunk[0] as u32,
-                                base_v + chunk[1] as u32,
-                                base_v + chunk[2] as u32,
-                            ],
-                            diff_tex,
-                            shad_tex: None,
-                            base_color,
-                            is_face_or_eye,
-                        });
-                    }
-                }
-            }
-            for child in node.children() {
-                visit_node(child, world_m, buffers, textures_len, verts, tris);
-            }
-        }
-
         let ident = [
             [1.0, 0.0, 0.0, 0.0],
             [0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
             [0.0, 0.0, 0.0, 1.0],
         ];
-        if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
-            for root in scene.nodes() {
-                visit_node(root, ident, &buffers, textures.len(), &mut verts, &mut tris);
+
+        // Pass 1: Walk scene hierarchy to compute world matrices & topological bone table
+        let num_nodes = doc.nodes().len();
+        let mut node_worlds: Vec<[[f32; 4]; 4]> = vec![ident; num_nodes];
+        let mut node_to_bone: HashMap<usize, usize> = HashMap::new();
+        let mut bones: Vec<Bone> = Vec::with_capacity(num_nodes);
+
+        fn collect_nodes(
+            node: gltf::Node,
+            parent_m: [[f32; 4]; 4],
+            parent_bone: i32,
+            node_worlds: &mut Vec<[[f32; 4]; 4]>,
+            node_to_bone: &mut HashMap<usize, usize>,
+            bones: &mut Vec<Bone>,
+        ) {
+            let world_m = mat4_mul_col(parent_m, node.transform().matrix());
+            let ni = node.index();
+            node_worlds[ni] = world_m;
+            let pivot = [world_m[3][0], world_m[3][1], world_m[3][2]];
+            let role = classify_bone(node.name().unwrap_or(""));
+            let b_idx = bones.len();
+            bones.push(Bone {
+                parent: parent_bone,
+                pivot,
+                role,
+                side_sign: if pivot[0] >= 0.0 { 1.0 } else { -1.0 },
+            });
+            node_to_bone.insert(ni, b_idx);
+            for child in node.children() {
+                collect_nodes(child, world_m, b_idx as i32, node_worlds, node_to_bone, bones);
             }
         }
+
+        if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
+            for root in scene.nodes() {
+                collect_nodes(root, ident, -1, &mut node_worlds, &mut node_to_bone, &mut bones);
+            }
+        }
+
+        // Pass 2: Extract all meshes, applying glTF skin bind matrices when present
+        let mut verts = Vec::new();
+        let mut tris = Vec::new();
+
+        for node in doc.nodes() {
+            let Some(mesh) = node.mesh() else {
+                continue;
+            };
+            let world_m = node_worlds[node.index()];
+
+            // Precompute skin bind-pose matrices (joint_world * inverse_bind_matrix)
+            let mut skin_mats: Vec<[[f32; 4]; 4]> = Vec::new();
+            let mut skin_bone_ids: Vec<u16> = Vec::new();
+            if let Some(skin) = node.skin() {
+                let joints: Vec<usize> = skin.joints().map(|j| j.index()).collect();
+                let ibms: Vec<[[f32; 4]; 4]> = skin
+                    .reader(|b| Some(&buffers[b.index()]))
+                    .read_inverse_bind_matrices()
+                    .map(|it| it.collect())
+                    .unwrap_or_else(|| vec![ident; joints.len()]);
+                for (ji, &node_i) in joints.iter().enumerate() {
+                    let ibm = ibms.get(ji).copied().unwrap_or(ident);
+                    skin_mats.push(mat4_mul_col(node_worlds[node_i], ibm));
+                    let b_id = node_to_bone.get(&node_i).copied().unwrap_or(0) as u16;
+                    skin_bone_ids.push(b_id);
+                }
+            }
+
+            for prim in mesh.primitives() {
+                let reader = prim.reader(|b| Some(&buffers[b.index()]));
+                let Some(pos_it) = reader.read_positions() else {
+                    continue;
+                };
+                let positions: Vec<[f32; 3]> = pos_it.collect();
+                let normals: Vec<[f32; 3]> = reader
+                    .read_normals()
+                    .map(|it| it.collect())
+                    .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; positions.len()]);
+                let uvs: Vec<[f32; 2]> = reader
+                    .read_tex_coords(0)
+                    .map(|tc| tc.into_f32().collect())
+                    .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
+                let indices: Vec<usize> = reader
+                    .read_indices()
+                    .map(|idx| idx.into_u32().map(|i| i as usize).collect())
+                    .unwrap_or_else(|| (0..positions.len()).collect());
+
+                let joints_0: Vec<[u16; 4]> = reader
+                    .read_joints(0)
+                    .map(|j| j.into_u16().collect())
+                    .unwrap_or_default();
+                let weights_0: Vec<[f32; 4]> = reader
+                    .read_weights(0)
+                    .map(|w| w.into_f32().collect())
+                    .unwrap_or_default();
+
+                let mat = prim.material();
+                let mat_name = mat.name().unwrap_or("").to_ascii_lowercase();
+                if mat_name.contains("outline") {
+                    continue;
+                }
+                let is_face_or_eye = mat_name.contains("face")
+                    || mat_name.contains("eye")
+                    || mat_name.contains("cheek")
+                    || mat_name.contains("mayu")
+                    || mat_name.contains("mouth");
+                let mul_blend = mat_name.contains("cheek");
+                let alpha_blend = mul_blend
+                    || matches!(mat.alpha_mode(), gltf::material::AlphaMode::Blend)
+                    || mat_name.contains("mayu")
+                    || mat_name.contains("mouth")
+                    || mat_name.contains("eye");
+                let unlit = is_face_or_eye || mat_name.starts_with("mtl_m");
+
+                let pbr = mat.pbr_metallic_roughness();
+                let diff_tex = pbr
+                    .base_color_texture()
+                    .map(|info| info.texture().source().index() + 1)
+                    .filter(|&i| i < textures.len())
+                    .unwrap_or(0);
+                let cf = pbr.base_color_factor();
+                let base_color = [
+                    (cf[0].clamp(0.0, 1.0) * 255.0) as u8,
+                    (cf[1].clamp(0.0, 1.0) * 255.0) as u8,
+                    (cf[2].clamp(0.0, 1.0) * 255.0) as u8,
+                    (cf[3].clamp(0.0, 1.0) * 255.0) as u8,
+                ];
+
+                let has_skin =
+                    !skin_mats.is_empty() && joints_0.len() == positions.len() && weights_0.len() == positions.len();
+
+                let base_v = verts.len() as u32;
+                for i in 0..positions.len() {
+                    if has_skin {
+                        let js = joints_0[i];
+                        let ws = weights_0[i];
+                        let wsum: f32 = ws.iter().sum();
+                        if wsum > 1e-5 {
+                            let inv = 1.0 / wsum;
+                            let mut px = 0.0f32;
+                            let mut py = 0.0f32;
+                            let mut pz = 0.0f32;
+                            let mut nx = 0.0f32;
+                            let mut ny = 0.0f32;
+                            let mut nz = 0.0f32;
+                            let mut b_ids = [0u16; 4];
+                            let mut b_ws = [0.0f32; 4];
+                            for slot in 0..4 {
+                                let w = ws[slot] * inv;
+                                if w <= 1e-5 {
+                                    continue;
+                                }
+                                let j_idx = (js[slot] as usize).min(skin_mats.len() - 1);
+                                let tp = xform_pt(&skin_mats[j_idx], positions[i]);
+                                let tn = xform_dir(&skin_mats[j_idx], normals[i]);
+                                px += tp[0] * w;
+                                py += tp[1] * w;
+                                pz += tp[2] * w;
+                                nx += tn[0] * w;
+                                ny += tn[1] * w;
+                                nz += tn[2] * w;
+                                b_ids[slot] = skin_bone_ids[j_idx];
+                                b_ws[slot] = w;
+                            }
+                            let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                            verts.push(SkinnedVertex {
+                                pos: [px, py, pz],
+                                norm: [nx / nlen, ny / nlen, nz / nlen],
+                                uv: uvs[i],
+                                bones: b_ids,
+                                weights: b_ws,
+                            });
+                            continue;
+                        }
+                    }
+                    verts.push(SkinnedVertex {
+                        pos: xform_pt(&world_m, positions[i]),
+                        norm: xform_dir(&world_m, normals[i]),
+                        uv: uvs[i],
+                        bones: [0; 4],
+                        weights: [0.0; 4],
+                    });
+                }
+                for chunk in indices.chunks_exact(3) {
+                    tris.push(TriIdx {
+                        i: [
+                            base_v + chunk[0] as u32,
+                            base_v + chunk[1] as u32,
+                            base_v + chunk[2] as u32,
+                        ],
+                        diff_tex,
+                        shad_tex: None,
+                        base_color,
+                        is_face_or_eye,
+                        alpha_blend,
+                        mul_blend,
+                        unlit,
+                    });
+                }
+            }
+        }
+
+        // Render opaque triangles first, then alpha-blended face overlays (cheeks, eyebrows, eyes, mouth)
+        tris.sort_by_key(|t| t.alpha_blend as u8);
 
         if tris.is_empty() {
             return Err(WinCtlError::invalid("glTF contained no triangles"));
         }
 
-        Ok(Self::finalize(verts, tris, Vec::new(), textures, false, form))
+        Ok(Self::finalize(verts, tris, bones, textures, false, form))
     }
 
     pub fn set_form(&mut self, form: FormMode) {
@@ -1392,27 +1531,48 @@ impl Scene3D {
                     let v = (w0 * uv[0][1] + w1 * uv[1][1] + w2 * uv[2][1]) * z;
                     let d = diff_tex.sample_bilinear(u, v);
                     let a = d[3] * bc[3];
-                    if a < 105.0 {
+                    if tri.alpha_blend {
+                        if a < 8.0 {
+                            continue;
+                        }
+                    } else if a < 105.0 {
                         continue;
                     }
 
-                    zbuf[idx] = z;
+                    if tri.mul_blend {
+                        // Multiplicative blush overlay (white=transparent, pink=soft rosy cheek tint!)
+                        let dst = ss_rgba[idx];
+                        if dst[3] > 0 {
+                            let af = (a / 255.0).clamp(0.0, 1.0);
+                            let mr = (dst[0] as f32 * (1.0 - af + af * (d[0] / 255.0))).clamp(0.0, 255.0) as u8;
+                            let mg = (dst[1] as f32 * (1.0 - af + af * (d[1] / 255.0))).clamp(0.0, 255.0) as u8;
+                            let mb = (dst[2] as f32 * (1.0 - af + af * (d[2] / 255.0))).clamp(0.0, 255.0) as u8;
+                            ss_rgba[idx] = [mr, mg, mb, dst[3]];
+                        }
+                        continue;
+                    }
+
+                    if !tri.alpha_blend || a >= 235.0 {
+                        zbuf[idx] = z;
+                    }
 
                     let ndotl = w0 * ndotl_arr[0] + w1 * ndotl_arr[1] + w2 * ndotl_arr[2];
-                    let rim = if tri.is_face_or_eye {
+                    let rim = if tri.is_face_or_eye || tri.unlit {
                         0.0
                     } else {
                         w0 * rim_arr[0] + w1 * rim_arr[1] + w2 * rim_arr[2]
                     };
 
-                    // Authentic Uma Musume anime cel-shading blend (diff <-> shad_c)
+                    // Authentic Uma Musume anime cel-shading blend (diff <-> shad_c) or clean unlit mini look
                     let cel_t = if tri.is_face_or_eye {
                         ((ndotl + 0.35) / 0.28).clamp(0.0, 1.0)
                     } else {
                         ((ndotl + 0.06) / 0.18).clamp(0.0, 1.0)
                     };
 
-                    let (mut r, mut g, mut b) = if let Some(stex) = shad_tex {
+                    let (mut r, mut g, mut b) = if tri.unlit {
+                        (d[0], d[1], d[2])
+                    } else if let Some(stex) = shad_tex {
                         let s = stex.sample_bilinear(u, v);
                         (
                             s[0] + (d[0] - s[0]) * cel_t,
@@ -1420,7 +1580,7 @@ impl Scene3D {
                             s[2] + (d[2] - s[2]) * cel_t,
                         )
                     } else {
-                        let k = 0.80 + 0.20 * cel_t;
+                        let k = 0.82 + 0.18 * cel_t;
                         (d[0] * k, d[1] * k, d[2] * k)
                     };
 
@@ -1428,7 +1588,18 @@ impl Scene3D {
                     g = (g * bc[1] + rim * 0.96).clamp(0.0, 255.0);
                     b = (b * bc[2] + rim * 1.05).clamp(0.0, 255.0);
 
-                    ss_rgba[idx] = [r as u8, g as u8, b as u8, 255];
+                    if tri.alpha_blend && a < 250.0 {
+                        let dst = ss_rgba[idx];
+                        let af = a / 255.0;
+                        let inv = 1.0 - af;
+                        let nr = (r * af + dst[0] as f32 * inv).clamp(0.0, 255.0) as u8;
+                        let ng = (g * af + dst[1] as f32 * inv).clamp(0.0, 255.0) as u8;
+                        let nb = (b * af + dst[2] as f32 * inv).clamp(0.0, 255.0) as u8;
+                        let na = (a + dst[3] as f32 * inv).clamp(0.0, 255.0) as u8;
+                        ss_rgba[idx] = [nr, ng, nb, na];
+                    } else {
+                        ss_rgba[idx] = [r as u8, g as u8, b as u8, 255];
+                    }
                 }
             }
         }

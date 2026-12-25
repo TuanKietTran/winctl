@@ -152,3 +152,10 @@ pwsh -File scripts\test-all.ps1
 ```
 
 Structured JSONL audit logs are written to `%LOCALAPPDATA%\winctl\logs\winctl.jsonl` (override with `WINCTL_LOG_DIR`, stderr tracing with `WINCTL_LOG=debug` or `-v`).
+
+## Third-Party 3D Model Credits
+
+No 3D models are bundled in this repository; users load local `.fbx` / `.glb` / `.gltf` / `.vrm` files via `--model`. Models used during local testing and demos:
+
+- **(Umamusume) Matikanetannhauser Chibi Race** by [symbol aughhhh (`@yabadiba`)](https://sketchfab.com/3d-models/umamusume-matikanetannhauser-chibi-race-404f85f749c8408586aa969af4134094) — licensed under [CC Attribution](https://creativecommons.org/licenses/by/4.0/) (character IP owned by Cygames, *Umamusume: Pretty Derby*).
+- **[FREE DL] Matikanetannhauser Model (FBX + Textures)** by [strawberryPOPsoda](https://www.deviantart.com/strawberrypopsoda/art/%5BFREE-DL%5D-Matikanetannhauser-Model-%28FBX%2B-Textures%29-1344278054) (character IP owned by Cygames, *Umamusume: Pretty Derby*).
