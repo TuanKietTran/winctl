@@ -1715,20 +1715,41 @@ fn handle_live(
                     "{wifi}\n{aud}  |  {disp}\nPasskey: enrolled={} unlocked={}\nHotkeys: Alt+Shift+Space/S/X/C",
                     auth_st.enrolled, auth_st.unlocked
                 );
-                let _ = winctl_core::overlay::show_hud("winctl · live status", &summary, 5000, -1, -1);
+                winctl_core::overlay::show_hud_async("winctl · live status", &summary, 5000, -1, -1);
                 continue;
             }
             if let Some((chord, act)) = actions.get((id - 1) as usize) {
+                if act == "prompt" {
+                    // Open prompt UI immediately, then dispatch handler asynchronously so hotkeys/Machitan never freeze!
+                    match winctl_core::overlay::run_prompt_ui(
+                        &format!("winctl prompt ({chord})"),
+                        "",
+                        false,
+                        0,
+                        None,
+                        handler,
+                    ) {
+                        Ok(mut res) if res.submitted && !res.text.trim().is_empty() => {
+                            let h_owned = handler.map(String::from);
+                            std::thread::spawn(move || {
+                                let _ = winctl_core::overlay::dispatch_prompt_payload(
+                                    h_owned.as_deref(),
+                                    &mut res,
+                                    hud,
+                                );
+                                println!("{}", serde_json::to_string(&res).unwrap_or_default());
+                            });
+                        }
+                        Ok(res) => {
+                            println!("{}", serde_json::to_string(&res).unwrap_or_default());
+                        }
+                        Err(e) => {
+                            eprintln!("prompt error: {e}");
+                        }
+                    }
+                    continue;
+                }
                 let req = match act.as_str() {
-                    "prompt" => Request::Prompt {
-                        header: format!("winctl prompt ({chord})"),
-                        initial: String::new(),
-                        at_cursor: false,
-                        timeout_ms: 0,
-                        attachment: None,
-                        handler: handler.map(String::from),
-                        hud,
-                    },
                     "sketch" => Request::Sketch {
                         out: std::env::temp_dir()
                             .join(format!("winctl_sketch_{}.png", winctl_core::logging::now_ms()))

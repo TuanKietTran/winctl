@@ -496,6 +496,25 @@ static LRESULT CALLBACK prompt_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             SetBkColor(hdc, RGB(24, 30, 41));
             return st ? (LRESULT)st->br_edit : (LRESULT)GetStockObject(BLACK_BRUSH);
         }
+        case WM_ACTIVATE:
+        case WM_LBUTTONDOWN:
+            if (st && st->edit) SetFocus(st->edit);
+            return 0;
+        case WM_KEYDOWN:
+            if (st && wp == VK_ESCAPE) {
+                st->submitted = 0;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (st && wp == VK_RETURN && st->edit) {
+                wchar_t wbuf[1024] = {0};
+                GetWindowTextW(st->edit, wbuf, 1024);
+                wide_to_utf8(wbuf, st->out_text, sizeof(st->out_text));
+                st->submitted = 1;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_TIMER:
             if (st) st->submitted = 0;
             DestroyWindow(hwnd);
@@ -590,8 +609,20 @@ int32_t winctl_overlay_prompt(
     st.orig_edit_proc = (WNDPROC)SetWindowLongPtrW(st.edit, GWLP_WNDPROC, (LONG_PTR)prompt_edit_subclass);
 
     ShowWindow(hwnd, SW_SHOW);
+    /* Reliably acquire keyboard focus even when triggered from background hotkey or NOACTIVATE indicator */
+    DWORD fg_tid = prev ? GetWindowThreadProcessId(prev, NULL) : 0;
+    DWORD my_tid = GetCurrentThreadId();
+    int attached = 0;
+    if (fg_tid != 0 && fg_tid != my_tid) {
+        attached = AttachThreadInput(my_tid, fg_tid, TRUE) ? 1 : 0;
+    }
+    BringWindowToTop(hwnd);
     SetForegroundWindow(hwnd);
+    SetActiveWindow(hwnd);
     SetFocus(st.edit);
+    if (attached) {
+        AttachThreadInput(my_tid, fg_tid, FALSE);
+    }
     SendMessageW(st.edit, EM_SETSEL, 0, -1);
 
     if (timeout_ms > 0) SetTimer(hwnd, 2, timeout_ms, NULL);

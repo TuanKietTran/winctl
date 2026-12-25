@@ -1707,7 +1707,7 @@ extern "C" fn scene_model_trampoline(form_mode: i32, path_utf8: *const c_char, u
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or(&p_str);
-                    let _ = crate::overlay::show_hud(
+                    crate::overlay::show_hud_async(
                         "winctl · 3D model switched",
                         fname,
                         2200,
@@ -1716,7 +1716,7 @@ extern "C" fn scene_model_trampoline(form_mode: i32, path_utf8: *const c_char, u
                     );
                 }
                 Err(e) => {
-                    let _ = crate::overlay::show_hud(
+                    crate::overlay::show_hud_async(
                         "winctl · 3D load failed",
                         &e.message,
                         3500,

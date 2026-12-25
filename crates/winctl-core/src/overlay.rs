@@ -220,6 +220,15 @@ pub fn show_hud(title: &str, text: &str, ttl_ms: u32, x: i32, y: i32) -> Result<
     })
 }
 
+/// Non-blocking HUD toast on its own thread (safe to call from any Win32 UI thread without WM_QUIT interference).
+pub fn show_hud_async(title: &str, text: &str, ttl_ms: u32, x: i32, y: i32) {
+    let t = title.to_string();
+    let b = text.to_string();
+    std::thread::spawn(move || {
+        let _ = show_hud(&t, &b, ttl_ms, x, y);
+    });
+}
+
 extern "C" fn indicator_query_handlers(out_buf: *mut c_char, out_cap: i32) {
     if out_buf.is_null() || out_cap <= 2 {
         return;
@@ -261,10 +270,10 @@ extern "C" fn indicator_select_handler(name_utf8: *const c_char) {
         } else {
             st.resolved_chain.join(" -> ")
         };
-        let _ = show_hud(
+        show_hud_async(
             "winctl · handler switched",
             &format!("Active: {label}\nChain: {chain_desc}"),
-            2400,
+            2600,
             -1,
             -1,
         );
@@ -280,11 +289,25 @@ pub fn install_indicator_handler_hooks() {
     }
 }
 
-fn dispatch_prompt_handler(
+pub fn dispatch_prompt_payload(
     explicit_handler: Option<&str>,
     payload: &mut PromptResult,
     show_brief_hud: bool,
 ) -> Result<()> {
+    let resolved = resolve_handler_chain(explicit_handler).unwrap_or_default();
+    if show_brief_hud && !resolved.is_empty() {
+        let first = &resolved[0];
+        let preview: String = payload.text.chars().take(90).collect();
+        show_hud_async(
+            &format!("winctl · running {first}..."),
+            &preview,
+            3200,
+            -1,
+            -1,
+        );
+    }
+
+    let t0 = std::time::Instant::now();
     let json_in = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
     let disp = dispatch_handler_chain(
         explicit_handler,
@@ -294,6 +317,7 @@ fn dispatch_prompt_handler(
         &payload.prev_exe,
         &json_in,
     )?;
+    let secs = t0.elapsed().as_secs_f32();
 
     payload.handler_used = disp.used_handler.clone();
     payload.handler_attempts = disp.attempts.clone();
@@ -302,11 +326,11 @@ fn dispatch_prompt_handler(
         payload.handler_output = Some(disp.output.clone());
         if show_brief_hud && !disp.output.is_empty() {
             let title = if disp.failover {
-                format!("winctl · {used} (failover)")
+                format!("winctl · {used} (failover, {secs:.1}s)")
             } else {
-                format!("winctl · {used}")
+                format!("winctl · {used} ({secs:.1}s)")
             };
-            let _ = show_hud(&title, &disp.output, 6500, -1, -1);
+            show_hud_async(&title, &disp.output, 10000, -1, -1);
         }
     } else if !disp.attempts.is_empty() {
         let summary = disp
@@ -323,23 +347,30 @@ fn dispatch_prompt_handler(
             .join("\n");
         payload.handler_output = Some(summary.clone());
         if show_brief_hud {
-            let _ = show_hud("winctl · all handlers failed", &summary, 5500, -1, -1);
+            show_hud_async("winctl · all handlers failed", &summary, 8000, -1, -1);
         }
+    } else if show_brief_hud && !payload.text.trim().is_empty() {
+        show_hud_async(
+            "winctl · prompt (local only)",
+            &format!("{}\n(No handler active — right-click Machitan -> Prompt Handler)", payload.text),
+            5000,
+            -1,
+            -1,
+        );
     }
     Ok(())
 }
 
-pub fn run_prompt(
+/// Show the floating Anywhere Prompt UI and return immediately upon Enter/Esc without dispatching the handler yet.
+pub fn run_prompt_ui(
     header: &str,
     initial: &str,
     at_cursor: bool,
     timeout_ms: u32,
     attachment: Option<String>,
     handler: Option<&str>,
-    brief_hud: bool,
 ) -> Result<PromptResult> {
     init_dpi_awareness();
-    // Show dynamic active/fallback handler right inside the prompt bar title
     let resolved_chain = resolve_handler_chain(handler).unwrap_or_default();
     let dyn_header = if resolved_chain.is_empty() {
         format!("{header}  [local]")
@@ -371,7 +402,7 @@ pub fn run_prompt(
         (String::new(), String::new())
     };
 
-    let mut result = PromptResult {
+    Ok(PromptResult {
         submitted: raw.submitted != 0,
         text: cbuf(&raw.text),
         prev_hwnd: raw.prev_hwnd,
@@ -382,10 +413,21 @@ pub fn run_prompt(
         handler_used: None,
         handler_output: None,
         handler_attempts: Vec::new(),
-    };
+    })
+}
 
+pub fn run_prompt(
+    header: &str,
+    initial: &str,
+    at_cursor: bool,
+    timeout_ms: u32,
+    attachment: Option<String>,
+    handler: Option<&str>,
+    brief_hud: bool,
+) -> Result<PromptResult> {
+    let mut result = run_prompt_ui(header, initial, at_cursor, timeout_ms, attachment, handler)?;
     if result.submitted {
-        dispatch_prompt_handler(handler, &mut result, brief_hud)?;
+        dispatch_prompt_payload(handler, &mut result, brief_hud)?;
     }
     Ok(result)
 }
