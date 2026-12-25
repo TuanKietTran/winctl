@@ -316,6 +316,64 @@ fn split_shell_args(s: &str) -> Vec<String> {
     out
 }
 
+fn machitan_quip(phase: u8) -> &'static str {
+    let idx = (crate::logging::now_ms() as usize) % 4;
+    match phase {
+        // Start working
+        0 => [
+            "Ei, ei, mun! On it~",
+            "Mambo~! Leave it to me!",
+            "Gotcha, Trainer! Moving right now~",
+            "Okay! Giving it my best!",
+        ][idx],
+        // Done cleanly
+        1 => [
+            "Ei, ei, mun! All done~",
+            "Mambo~! Finished cleanly!",
+            "Hehe, nailed it, Trainer!",
+            "Done and dusted! Anything else?",
+        ][idx],
+        // Failover done
+        2 => [
+            "Whoa—switched lanes, Mambo! All done~",
+            "Took a detour, Trainer, but nailed it!",
+            "Ei, ei, mun! Backup came through~",
+            "Mambo~! Switched gears and finished!",
+        ][idx],
+        // Error
+        _ => [
+            "Uwaa~ tripped a bit! Try once more?",
+            "Uh-oh, stumbled on that one, Trainer~",
+            "Mambo... that didn't go through!",
+            "Awaa~ hit a snag, Trainer!",
+        ][idx],
+    }
+}
+
+fn user_wants_reply(prompt: &str) -> bool {
+    if std::env::var("WINCTL_VERBOSE_HUD")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let t = prompt.trim();
+    if t.ends_with('?') || t.starts_with('?') {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    for prefix in [
+        "what ", "why ", "how ", "who ", "when ", "where ", "which ",
+        "explain ", "tell ", "describe ", "summarize ", "list ", "check ",
+        "say ", "ask ", "answer ", "reply ", "show me ", "status",
+    ] {
+        if low.starts_with(prefix) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn dispatch_prompt_payload(
     explicit_handler: Option<&str>,
     payload: &mut PromptResult,
@@ -345,14 +403,14 @@ pub fn dispatch_prompt_payload(
                     } else if !stderr_s.is_empty() {
                         stderr_s
                     } else if o.status.success() {
-                        "ok".to_string()
+                        machitan_quip(1).to_string()
                     } else {
                         format!("exit code {}", o.status.code().unwrap_or(-1))
                     };
                     payload.handler_used = Some("winctl".to_string());
                     payload.handler_output = Some(msg.clone());
                     if show_brief_hud {
-                        show_hud_async(&format!("winctl ({ms}ms)"), &msg, 6500, -1, -1);
+                        show_hud_async(&format!("Machitan ♪ ({ms}ms)"), &msg, 4500, -1, -1);
                     }
                     return Ok(());
                 }
@@ -361,7 +419,7 @@ pub fn dispatch_prompt_payload(
                     payload.handler_used = Some("winctl".to_string());
                     payload.handler_output = Some(msg.clone());
                     if show_brief_hud {
-                        show_hud_async("winctl · error", &msg, 5000, -1, -1);
+                        show_hud_async("Machitan ♪", machitan_quip(3), 4000, -1, -1);
                     }
                     return Ok(());
                 }
@@ -369,17 +427,10 @@ pub fn dispatch_prompt_payload(
         }
     }
 
+    let wants_reply = user_wants_reply(&payload.text);
     let resolved = resolve_handler_chain(explicit_handler).unwrap_or_default();
     if show_brief_hud && !resolved.is_empty() {
-        let first = &resolved[0];
-        let preview: String = payload.text.chars().take(90).collect();
-        show_hud_async(
-            &format!("winctl · running {first}..."),
-            &preview,
-            3200,
-            -1,
-            -1,
-        );
+        show_hud_async("Machitan ♪", machitan_quip(0), 2200, -1, -1);
     }
 
     // Build native winctl desktop-control context right inside winctl (keeps registry.json CLI hooks clean & unmodified)
@@ -390,7 +441,6 @@ pub fn dispatch_prompt_payload(
     let effective_prompt = if raw_mode || resolved.is_empty() {
         payload.text.clone()
     } else {
-        // Capture current screen snapshot so the handler can see exact UI coordinates immediately
         if payload.attachment.is_none() {
             let sp = std::env::temp_dir()
                 .join(format!("winctl_ctx_{}.png", crate::logging::now_ms()))
@@ -420,14 +470,19 @@ pub fn dispatch_prompt_payload(
             .as_deref()
             .or(ctx_shot_path.as_deref())
             .unwrap_or("none");
+        let reply_rule = if wants_reply {
+            "Answer concisely in 1-2 short sentences."
+        } else {
+            "Work quietly—do not narrate or write explanations; output only 'ok' when finished."
+        };
         format!(
             "[winctl Desktop Control]\n\
              Control the user's real Windows screen directly with mouse and keyboard using `{exe_s} --no-daemon` (also on PATH as `winctl`).\n\
              Commands: `winctl windows`, `winctl focus --title \"<t>\"`, `winctl snapshot --title \"<t>\" --interactive`, `winctl click --ref <id>`, `winctl click --x <X> --y <Y> --mode foreground --force`, `winctl type --text \"<text>\" --enter --focus --force`, `winctl key \"<chord>\" --force`, `winctl scroll --dy -300`, `winctl shot --screen -o <path>`, `winctl open <target>`, `winctl resize`.\n\
-             Act directly on the visible desktop/app/VM via mouse & keyboard (`winctl`) instead of only running background shell commands, and verify visually with `winctl shot`.\n\
+             Act directly on the visible desktop/app/VM via mouse & keyboard (`winctl`), verifying visually with `winctl shot`.\n\
              Active window: \"{}\" ({}) | Cursor: ({},{}) | Screen/Attachment: {}\n\
              Visible windows: {}\n\
-             Reply briefly (1-2 sentences) summarizing the on-screen actions taken.\n\
+             {}\n\
              Request: {}",
             payload.prev_title,
             payload.prev_exe,
@@ -435,6 +490,7 @@ pub fn dispatch_prompt_payload(
             payload.cursor.1,
             att_s,
             win_summary,
+            reply_rule,
             payload.text
         )
     };
@@ -457,13 +513,23 @@ pub fn dispatch_prompt_payload(
 
     if let Some(ref used) = disp.used_handler {
         payload.handler_output = Some(disp.output.clone());
-        if show_brief_hud && !disp.output.is_empty() {
-            let title = if disp.failover {
-                format!("winctl · {used} (failover, {secs:.1}s)")
+        if show_brief_hud {
+            if wants_reply && !disp.output.is_empty() {
+                let title = if disp.failover {
+                    format!("Machitan ♪ · {used} (failover, {secs:.1}s)")
+                } else {
+                    format!("Machitan ♪ · {used} ({secs:.1}s)")
+                };
+                show_hud_async(&title, &disp.output, 9000, -1, -1);
             } else {
-                format!("winctl · {used} ({secs:.1}s)")
-            };
-            show_hud_async(&title, &disp.output, 10000, -1, -1);
+                // Silent-work mode: Machitan smalltalk quip only—no wall of text!
+                let quip = if disp.failover {
+                    machitan_quip(2)
+                } else {
+                    machitan_quip(1)
+                };
+                show_hud_async(&format!("Machitan ♪ ({secs:.1}s)"), quip, 3200, -1, -1);
+            }
         }
     } else if !disp.attempts.is_empty() {
         let summary = disp
@@ -478,18 +544,12 @@ pub fn dispatch_prompt_payload(
             })
             .collect::<Vec<_>>()
             .join("\n");
-        payload.handler_output = Some(summary.clone());
+        payload.handler_output = Some(summary);
         if show_brief_hud {
-            show_hud_async("winctl · all handlers failed", &summary, 8000, -1, -1);
+            show_hud_async("Machitan ♪", machitan_quip(3), 4500, -1, -1);
         }
     } else if show_brief_hud && !payload.text.trim().is_empty() {
-        show_hud_async(
-            "winctl · prompt (local only)",
-            &format!("{}\n(No handler active — right-click Machitan -> Prompt Handler)", payload.text),
-            5000,
-            -1,
-            -1,
-        );
+        show_hud_async("Machitan ♪", "Ei, ei, mun! No handler active right now~", 3500, -1, -1);
     }
     Ok(())
 }
