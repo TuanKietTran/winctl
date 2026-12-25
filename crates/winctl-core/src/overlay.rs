@@ -382,12 +382,70 @@ pub fn dispatch_prompt_payload(
         );
     }
 
+    // Build native winctl desktop-control context right inside winctl (keeps registry.json CLI hooks clean & unmodified)
+    let raw_mode = std::env::var("WINCTL_RAW_PROMPT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mut ctx_shot_path: Option<String> = None;
+    let effective_prompt = if raw_mode || resolved.is_empty() {
+        payload.text.clone()
+    } else {
+        // Capture current screen snapshot so the handler can see exact UI coordinates immediately
+        if payload.attachment.is_none() {
+            let sp = std::env::temp_dir()
+                .join(format!("winctl_ctx_{}.png", crate::logging::now_ms()))
+                .to_string_lossy()
+                .to_string();
+            if crate::capture::capture_and_save(None, &sp, 1920, None).is_ok() {
+                ctx_shot_path = Some(sp);
+            }
+        }
+        let win_summary = crate::win32::list_windows(false)
+            .into_iter()
+            .filter(|w| !w.title.trim().is_empty())
+            .take(10)
+            .map(|w| {
+                format!(
+                    "{} '{}' [{},{},{}x{}]",
+                    w.exe, w.title, w.rect.x, w.rect.y, w.rect.w, w.rect.h
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let exe_s = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "winctl.exe".to_string());
+        let att_s = payload
+            .attachment
+            .as_deref()
+            .or(ctx_shot_path.as_deref())
+            .unwrap_or("none");
+        format!(
+            "[winctl Desktop Control]\n\
+             Control the user's real Windows screen directly with mouse and keyboard using `{exe_s} --no-daemon` (also on PATH as `winctl`).\n\
+             Commands: `winctl windows`, `winctl focus --title \"<t>\"`, `winctl snapshot --title \"<t>\" --interactive`, `winctl click --ref <id>`, `winctl click --x <X> --y <Y> --mode foreground --force`, `winctl type --text \"<text>\" --enter --focus --force`, `winctl key \"<chord>\" --force`, `winctl scroll --dy -300`, `winctl shot --screen -o <path>`, `winctl open <target>`, `winctl resize`.\n\
+             Act directly on the visible desktop/app/VM via mouse & keyboard (`winctl`) instead of only running background shell commands, and verify visually with `winctl shot`.\n\
+             Active window: \"{}\" ({}) | Cursor: ({},{}) | Screen/Attachment: {}\n\
+             Visible windows: {}\n\
+             Reply briefly (1-2 sentences) summarizing the on-screen actions taken.\n\
+             Request: {}",
+            payload.prev_title,
+            payload.prev_exe,
+            payload.cursor.0,
+            payload.cursor.1,
+            att_s,
+            win_summary,
+            payload.text
+        )
+    };
+    let effective_att = payload.attachment.as_deref().or(ctx_shot_path.as_deref());
+
     let t0 = std::time::Instant::now();
     let json_in = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
     let disp = dispatch_handler_chain(
         explicit_handler,
-        &payload.text,
-        payload.attachment.as_deref(),
+        &effective_prompt,
+        effective_att,
         &payload.prev_title,
         &payload.prev_exe,
         &json_in,
