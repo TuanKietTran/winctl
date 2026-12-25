@@ -176,15 +176,15 @@ impl Mat34 {
     }
 
     #[inline]
-    fn from_scale_pivot(pivot: [f32; 3], sx: f32, sy: f32, sz: f32) -> Self {
+    fn from_uniform_scale_pivot(pivot: [f32; 3], s: f32) -> Self {
         let px = pivot[0];
         let py = pivot[1];
         let pz = pivot[2];
         Self {
             m: [
-                [sx, 0.0, 0.0, px - sx * px],
-                [0.0, sy, 0.0, py - sy * py],
-                [0.0, 0.0, sz, pz - sz * pz],
+                [s, 0.0, 0.0, px - s * px],
+                [0.0, s, 0.0, py - s * py],
+                [0.0, 0.0, s, pz - s * pz],
             ],
         }
     }
@@ -244,6 +244,7 @@ impl Mat34 {
 
 struct Scratch {
     bone_mats: Vec<Mat34>,
+    bone_scales: Vec<f32>,
     anim_pos: Vec<[f32; 3]>,
     anim_norm: Vec<[f32; 3]>,
     ss_w: usize,
@@ -964,6 +965,7 @@ impl Scene3D {
             form,
             scratch: Scratch {
                 bone_mats: vec![Mat34::IDENTITY; n_bones],
+                bone_scales: vec![1.0; n_bones],
                 anim_pos: vec![[0.0; 3]; n_verts],
                 anim_norm: vec![[0.0, 1.0, 0.0]; n_verts],
                 ss_w: 0,
@@ -1003,41 +1005,6 @@ impl Scene3D {
             (self.bounds_min[2] + self.bounds_max[2]) * 0.5,
         ];
 
-        // Compute average pivot of left/right eye clusters for clean uniform chibi eye enlargement
-        let mut eye_l_sum = [0.0f32; 3];
-        let mut eye_l_cnt = 0.0f32;
-        let mut eye_r_sum = [0.0f32; 3];
-        let mut eye_r_cnt = 0.0f32;
-        if chibi {
-            for b in &self.bones {
-                match b.role {
-                    BoneRole::EyeL => {
-                        eye_l_sum[0] += b.pivot[0];
-                        eye_l_sum[1] += b.pivot[1];
-                        eye_l_sum[2] += b.pivot[2];
-                        eye_l_cnt += 1.0;
-                    }
-                    BoneRole::EyeR => {
-                        eye_r_sum[0] += b.pivot[0];
-                        eye_r_sum[1] += b.pivot[1];
-                        eye_r_sum[2] += b.pivot[2];
-                        eye_r_cnt += 1.0;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let eye_l_center = if eye_l_cnt > 0.0 {
-            [eye_l_sum[0] / eye_l_cnt, eye_l_sum[1] / eye_l_cnt, eye_l_sum[2] / eye_l_cnt]
-        } else {
-            [0.0; 3]
-        };
-        let eye_r_center = if eye_r_cnt > 0.0 {
-            [eye_r_sum[0] / eye_r_cnt, eye_r_sum[1] / eye_r_cnt, eye_r_sum[2] / eye_r_cnt]
-        } else {
-            [0.0; 3]
-        };
-
         for i in 0..self.bones.len() {
             let b = self.bones[i];
             let s = b.side_sign; // +1 for +X side, -1 for -X side
@@ -1067,8 +1034,7 @@ impl Scene3D {
                 }
                 // Relax shoulders down naturally
                 BoneRole::ShoulderL | BoneRole::ShoulderR => (0.0, 0.0, -s * 0.10),
-                // In Chibi mode: cute outward mini A-pose (sleeves & hands clearly visible like #1!);
-                // in Full mode: relaxed arms at sides
+                // In Chibi mode: cute outward mini A-pose; in Full mode: relaxed arms at sides
                 BoneRole::ArmL | BoneRole::ArmR => {
                     let arm_drop = if chibi { 0.56 } else { 1.06 } + breath * 0.03;
                     let arm_fwd = if chibi { 0.04 } else { 0.14 } + sway * 0.03;
@@ -1105,13 +1071,7 @@ impl Scene3D {
                     let p = t * 1.9 - k as f32 * 0.4;
                     (0.04 + p.sin() * 0.05, 0.0, p.cos() * 0.06)
                 }
-                BoneRole::HairBangs => {
-                    if chibi {
-                        (-0.10, 0.0, 0.0)
-                    } else {
-                        (0.0, 0.0, 0.0)
-                    }
-                }
+                BoneRole::HairBangs => (0.0, 0.0, 0.0),
                 BoneRole::HairSideL(k) | BoneRole::HairSideR(k) => {
                     let p = t * 1.5 - k as f32 * 0.35;
                     (0.02 + p.sin() * 0.03, 0.0, p.cos() * 0.025)
@@ -1124,7 +1084,6 @@ impl Scene3D {
                     let p = t * 1.4 - k as f32 * 0.35;
                     (0.03 + p.sin() * 0.035, 0.0, tail_wave * 0.015)
                 }
-                // Slight natural leg stance (less stiff than rigid parallel feet)
                 BoneRole::ThighL | BoneRole::ThighR => (0.0, 0.0, s * (if chibi { 0.015 } else { 0.035 })),
             };
 
@@ -1134,95 +1093,55 @@ impl Scene3D {
                 Mat34::from_euler_pivot(b.pivot, rx, ry, rz)
             };
 
-            // Official #1 Uma Musume mini/chibi proportions:
-            // Hair stops at chin/collar (revealing full white blouse + bow + corset!),
-            // slender compact bell skirt narrower than head, tiny tapered boots, big round sparkly eyes!
+            // Strictly 1:1:1 UNIFORM scaling everywhere in Chibi mode -> ZERO squish/stretch anywhere!
+            let parent_u = if b.parent >= 0 {
+                self.scratch.bone_scales[b.parent as usize]
+            } else {
+                1.0
+            };
+            let mut local_u = 1.0f32;
             if chibi {
                 match b.role {
                     BoneRole::Hip => {
-                        let sc = Mat34::from_scale_pivot(feet_pivot, 0.65, 0.58, 0.65);
+                        local_u = 0.64;
+                        let sc = Mat34::from_uniform_scale_pivot(feet_pivot, local_u);
                         local = sc.mul(&local);
                     }
-                    BoneRole::Skirt(0) => {
-                        // Compact bell skirt ~60% of head+hair width (exact #1 silhouette)
-                        let sc = Mat34::from_scale_pivot(b.pivot, 0.72, 0.86, 0.72);
-                        local = local.mul(&sc);
+                    BoneRole::Waist if (parent_u - 1.0).abs() < 1e-4 => {
+                        local_u = 0.64;
+                        let sc = Mat34::from_uniform_scale_pivot(feet_pivot, local_u);
+                        local = sc.mul(&local);
                     }
                     BoneRole::ThighL | BoneRole::ThighR => {
-                        let sc = Mat34::from_scale_pivot(b.pivot, 0.72, 0.54, 0.72);
-                        local = local.mul(&sc);
-                    }
-                    BoneRole::AnkleL | BoneRole::AnkleR => {
-                        // Taper tiny chibi boots cleanly at the feet
-                        let sc = Mat34::from_scale_pivot(b.pivot, 0.74, 0.86, 0.74);
-                        local = local.mul(&sc);
-                    }
-                    BoneRole::Waist => {
-                        let sc = Mat34::from_scale_pivot(b.pivot, 0.94, 0.82, 0.94);
-                        local = local.mul(&sc);
-                    }
-                    BoneRole::ArmL | BoneRole::ArmR => {
-                        // Cute short mini sleeves & hands clearly visible at sides
-                        let sc = Mat34::from_scale_pivot(b.pivot, 0.64, 0.86, 0.86);
-                        local = local.mul(&sc);
-                    }
-                    BoneRole::Neck => {
-                        let sc = Mat34::from_scale_pivot(b.pivot, 0.78, 0.76, 0.78);
+                        local_u = 0.82;
+                        let sc = Mat34::from_uniform_scale_pivot(b.pivot, local_u);
                         local = local.mul(&sc);
                     }
                     BoneRole::Head => {
-                        // Parent accumulated scale: X/Z = 0.65*0.94*0.78 = 0.4766, Y = 0.58*0.82*0.76 = 0.3615
-                        // UNIFORM un-squished spherical chibi head (1.66w x 1.66h x 1.60d -> tall beret + tall ears + round face!)
-                        let sc = Mat34::from_scale_pivot(
-                            b.pivot,
-                            1.66 / 0.4766,
-                            1.66 / 0.3615,
-                            1.60 / 0.4766,
-                        );
+                        // Exact 1:1:1 original head ratio at 1.48 / 0.64 = 2.31x chibi head-to-body ratio!
+                        local_u = 1.48 / parent_u;
+                        let sc = Mat34::from_uniform_scale_pivot(b.pivot, local_u);
                         local = local.mul(&sc);
                     }
-                    BoneRole::CheekL | BoneRole::CheekR => {
-                        // Subtle soft cheeks without vertical squish
-                        let sc = Mat34::from_scale_pivot(b.pivot, 1.12, 1.06, 1.08);
-                        local = local.mul(&sc);
-                    }
-                    BoneRole::Chin => {
-                        let sc = Mat34::from_scale_pivot(b.pivot, 1.08, 0.90, 1.02);
-                        local = local.mul(&sc);
-                    }
-                    BoneRole::HairSideL(0) | BoneRole::HairSideR(0) => {
-                        // Smooth collar-length curls (un-squished, hugging cheeks naturally like #1!)
-                        let sc = Mat34::from_scale_pivot(b.pivot, 1.00, 0.70, 0.96);
-                        local = local.mul(&sc);
-                    }
-                    BoneRole::HairBack(0) => {
-                        let sc = Mat34::from_scale_pivot(b.pivot, 1.00, 0.72, 0.96);
-                        local = local.mul(&sc);
-                    }
-                    BoneRole::EyeL if eye_l_cnt > 0.0 => {
-                        let sc = Mat34::from_scale_pivot(eye_l_center, 1.24, 1.32, 1.04);
-                        local = local.mul(&sc);
-                    }
-                    BoneRole::EyeR if eye_r_cnt > 0.0 => {
-                        let sc = Mat34::from_scale_pivot(eye_r_center, 1.24, 1.32, 1.04);
+                    BoneRole::HairSideL(0) | BoneRole::HairSideR(0) | BoneRole::HairBack(0) => {
+                        local_u = 0.78;
+                        let sc = Mat34::from_uniform_scale_pivot(b.pivot, local_u);
                         local = local.mul(&sc);
                     }
                     BoneRole::Tail(0) => {
-                        // Keep tail tucked neatly between boots (doesn't poke below feet!)
-                        let sc = Mat34::from_scale_pivot(b.pivot, 0.84, 0.68, 0.84);
+                        local_u = 0.74;
+                        let sc = Mat34::from_uniform_scale_pivot(b.pivot, local_u);
                         local = local.mul(&sc);
                     }
                     BoneRole::RibbonL(0) | BoneRole::RibbonR(0) => {
-                        let sc = Mat34::from_scale_pivot(b.pivot, 0.72, 0.60, 0.72);
-                        local = local.mul(&sc);
-                    }
-                    BoneRole::Mantle(0) => {
-                        let sc = Mat34::from_scale_pivot(b.pivot, 0.76, 0.66, 0.76);
+                        local_u = 0.68;
+                        let sc = Mat34::from_uniform_scale_pivot(b.pivot, local_u);
                         local = local.mul(&sc);
                     }
                     _ => {}
                 }
             }
+            self.scratch.bone_scales[i] = parent_u * local_u;
 
             self.scratch.bone_mats[i] = if b.parent >= 0 {
                 self.scratch.bone_mats[b.parent as usize].mul(&local)
