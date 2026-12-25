@@ -245,6 +245,15 @@ WINCTL_API winctl_status_t winctl_hud_show(
     int32_t y
 );
 
+/* Animated transparent background indicator (style: 0=mambo, 1=crab, 2=orb, 3=code) */
+WINCTL_API winctl_status_t winctl_indicator_show(
+    const char* style_utf8,
+    const char* label_utf8,
+    int32_t x,
+    int32_t y,
+    uint32_t duration_ms
+);
+
 #ifdef __cplusplus
 }
 #endif

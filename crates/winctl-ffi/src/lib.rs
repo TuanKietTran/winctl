@@ -676,3 +676,19 @@ pub extern "C" fn winctl_hud_show(
         ptr::null_mut(),
     )
 }
+
+#[no_mangle]
+pub extern "C" fn winctl_indicator_show(
+    style_utf8: *const c_char,
+    label_utf8: *const c_char,
+    x: i32,
+    y: i32,
+    duration_ms: u32,
+) -> c_int {
+    let style = cstr_opt(style_utf8).unwrap_or_else(|| "mambo".to_string());
+    let label = cstr_opt(label_utf8).unwrap_or_default();
+    match winctl_core::overlay::run_indicator(&style, &label, x, y, duration_ms) {
+        Ok(()) => 0,
+        Err(e) => e.code.as_abi_status(),
+    }
+}

@@ -21,6 +21,7 @@ use winctl_core::hardware::{
 use winctl_core::logging::{init_tracing, read_tail};
 use winctl_core::overlay::{
     HotkeyHandle, HudResult, PickResult, PromptResult, SketchResult, SnipResult, parse_hotkey_spec,
+    run_indicator, run_indicator_with_tray,
 };
 use winctl_core::policy::{PolicyConfig, PolicyPatch};
 use winctl_core::protocol::{
@@ -468,6 +469,30 @@ enum Cmd {
         hud: bool,
         #[arg(long, default_value_t = 0, help = "Exit after N ms (0 = run until Ctrl+C)")]
         duration_ms: u64,
+    },
+    /// Show live animated transparent background indicator (mambo, crab, orb, code; double-click cycles, right-click closes)
+    Indicator {
+        #[arg(long, default_value = "mambo", help = "mambo, crab, orb, or code")]
+        style: String,
+        #[arg(long, default_value = "")]
+        label: String,
+        #[arg(long, allow_hyphen_values = true, default_value_t = -1)]
+        x: i32,
+        #[arg(long, allow_hyphen_values = true, default_value_t = -1)]
+        y: i32,
+        #[arg(long, default_value_t = 0, help = "Auto-close after N ms (0 = until right-clicked)")]
+        duration_ms: u32,
+    },
+    /// Run live background mode: animated transparent indicator + global hotkeys (prompt/sketch/snip/pick)
+    Live {
+        #[arg(long, default_value = "mambo", help = "Indicator style: mambo, crab, orb, or code")]
+        style: String,
+        #[arg(long, default_value = "")]
+        label: String,
+        #[arg(long, help = "Registered handler from registry.json for prompt/sketch")]
+        handler: Option<String>,
+        #[arg(long, help = "Show brief-answer HUD for handler replies")]
+        hud: bool,
     },
 }
 
@@ -1500,7 +1525,137 @@ fn run(cli: Cli, pipe: &str) -> Result<(), WinCtlError> {
             hud,
             duration_ms,
         } => handle_hotkey(&cli, pipe, binds, handler.as_deref(), *hud, *duration_ms),
+        Cmd::Indicator {
+            style,
+            label,
+            x,
+            y,
+            duration_ms,
+        } => run_indicator(style, label, *x, *y, *duration_ms),
+        Cmd::Live {
+            style,
+            label,
+            handler,
+            hud,
+        } => handle_live(&cli, pipe, style, label, handler.as_deref(), *hud),
     }
+}
+
+fn handle_live(
+    cli: &Cli,
+    pipe: &str,
+    style: &str,
+    label: &str,
+    handler: Option<&str>,
+    hud: bool,
+) -> Result<(), WinCtlError> {
+    let binds = vec![
+        "alt+shift+space=prompt".to_string(),
+        "alt+shift+s=sketch".to_string(),
+        "alt+shift+x=snip".to_string(),
+        "alt+shift+c=pick".to_string(),
+    ];
+    let (tx, rx) = std::sync::mpsc::channel::<i32>();
+    let tx_tray = tx.clone();
+
+    let st_s = style.to_string();
+    let lb_s = label.to_string();
+    let ind_thread = std::thread::spawn(move || {
+        let _ = run_indicator_with_tray(&st_s, &lb_s, -1, -1, 0, true, move |action_id| {
+            let _ = tx_tray.send(action_id);
+        });
+    });
+
+    let mut specs = Vec::new();
+    let mut actions: Vec<(String, String)> = Vec::new();
+    for (idx, b) in binds.iter().enumerate() {
+        let (chord, act) = b.split_once('=').unwrap();
+        specs.push(parse_hotkey_spec((idx + 1) as i32, chord)?);
+        actions.push((chord.to_string(), act.to_string()));
+    }
+    let hk = HotkeyHandle::start(&specs, move |id| {
+        let _ = tx.send(id);
+    })?;
+
+    println!(
+        "winctl live active (style={style}, tray=on, hotkeys={}/4: Alt+Shift+Space=prompt, Alt+Shift+S=sketch, Alt+Shift+X=snip, Alt+Shift+C=pick)",
+        hk.registered
+    );
+
+    while !ind_thread.is_finished() {
+        if let Ok(id) = rx.recv_timeout(std::time::Duration::from_millis(120)) {
+            if id == 5 {
+                // Tray "Show System Status HUD"
+                let aud = winctl_core::hardware::audio_list(false)
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|a| a.default))
+                    .map(|a| format!("Audio: {}%{}", a.volume_pct, if a.muted { " (muted)" } else { "" }))
+                    .unwrap_or_else(|| "Audio: n/a".to_string());
+                let disp = winctl_core::hardware::display_list()
+                    .into_iter()
+                    .next()
+                    .map(|d| format!("Display: {}%", d.brightness_pct))
+                    .unwrap_or_else(|| "Display: n/a".to_string());
+                let wifi = winctl_core::hardware::wifi_status()
+                    .into_iter()
+                    .next()
+                    .map(|w| format!("Wi-Fi: {} ({}%)", w.ssid, w.signal_pct))
+                    .unwrap_or_else(|| "Wi-Fi: none".to_string());
+                let auth_st = winctl_core::auth::AuthGuard::new().status();
+                let summary = format!(
+                    "{wifi}\n{aud}  |  {disp}\nPasskey: enrolled={} unlocked={}\nHotkeys: Alt+Shift+Space/S/X/C",
+                    auth_st.enrolled, auth_st.unlocked
+                );
+                let _ = winctl_core::overlay::show_hud("winctl · live status", &summary, 5000, -1, -1);
+                continue;
+            }
+            if let Some((chord, act)) = actions.get((id - 1) as usize) {
+                let req = match act.as_str() {
+                    "prompt" => Request::Prompt {
+                        header: format!("winctl prompt ({chord})"),
+                        initial: String::new(),
+                        at_cursor: false,
+                        timeout_ms: 0,
+                        attachment: None,
+                        handler: handler.map(String::from),
+                        hud,
+                    },
+                    "sketch" => Request::Sketch {
+                        out: std::env::temp_dir()
+                            .join(format!("winctl_sketch_{}.png", winctl_core::logging::now_ms()))
+                            .to_string_lossy()
+                            .to_string(),
+                        full_screen: false,
+                        padding: 48,
+                        timeout_ms: 0,
+                        handler: handler.map(String::from),
+                        hud,
+                    },
+                    "snip" => Request::Snip {
+                        out: std::env::temp_dir()
+                            .join(format!("winctl_snip_{}.png", winctl_core::logging::now_ms()))
+                            .to_string_lossy()
+                            .to_string(),
+                        timeout_ms: 0,
+                        chain_prompt: false,
+                        handler: handler.map(String::from),
+                        hud,
+                    },
+                    _ => Request::Pick {
+                        copy: true,
+                        timeout_ms: 0,
+                    },
+                };
+                if let Ok(resp) = exec_req(cli, pipe, req) {
+                    println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+                }
+            }
+        }
+    }
+
+    hk.stop();
+    let _ = ind_thread.join();
+    Ok(())
 }
 
 fn handle_hotkey(

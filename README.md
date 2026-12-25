@@ -110,6 +110,8 @@ winctl sketch -o sketch.png --handler my-tool --hud   # Shift=box, Alt=arrow, 1-
 winctl snip -o region.png --prompt
 winctl pick                                         # eyedropper: #RRGGBB + coords + window
 winctl hud --title "Result" --text "Done in 4ms" --ttl-ms 4000
+winctl indicator --style mambo                      # mambo | crab | orb | code (double-click cycles, drag moves, right-click exits)
+winctl live --style mambo                           # indicator + global hotkeys (Alt+Shift+Space/S/X/C)
 winctl hotkey --bind "alt+shift+space=prompt" --bind "alt+shift+s=sketch" --bind "alt+shift+x=snip" --bind "alt+shift+c=pick"
 ```
 

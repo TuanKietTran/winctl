@@ -107,6 +107,25 @@ extern "C" {
     ) -> *mut RawHotkeyPump;
 
     fn winctl_hotkey_stop(pump: *mut RawHotkeyPump);
+
+    fn winctl_indicator_run(
+        style: i32,
+        label_utf8: *const c_char,
+        pos_x: i32,
+        pos_y: i32,
+        duration_ms: u32,
+    ) -> i32;
+
+    fn winctl_indicator_run_ex(
+        style: i32,
+        label_utf8: *const c_char,
+        pos_x: i32,
+        pos_y: i32,
+        duration_ms: u32,
+        with_tray: i32,
+        action_cb: Option<RawHotkeyCb>,
+        action_ud: *mut c_void,
+    ) -> i32;
 }
 
 fn cbuf(buf: &[c_char]) -> String {
@@ -453,6 +472,72 @@ pub fn run_pick(copy_hex: bool, timeout_ms: u32) -> Result<PickResult> {
         title: cbuf(&raw.title),
         copied: raw.committed != 0 && copy_hex,
     })
+}
+
+pub fn parse_indicator_style(name: &str) -> Result<i32> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "mambo" | "matikanetannhauser" | "tannhauser" => Ok(0),
+        "crab" | "ferris" => Ok(1),
+        "orb" | "cortana" | "ring" => Ok(2),
+        "code" | "dev" | "bracket" => Ok(3),
+        _ => Err(WinCtlError::invalid(format!(
+            "unknown indicator style '{name}'; expected mambo, crab, orb, or code"
+        ))),
+    }
+}
+
+pub fn run_indicator(
+    style: &str,
+    label: &str,
+    x: i32,
+    y: i32,
+    duration_ms: u32,
+) -> Result<()> {
+    init_dpi_awareness();
+    let style_id = parse_indicator_style(style)?;
+    let lbl = CString::new(label.replace('\0', " ")).unwrap_or_default();
+    let ok = unsafe { winctl_indicator_run(style_id, lbl.as_ptr(), x, y, duration_ms) };
+    if ok == 0 {
+        return Err(WinCtlError::win32("winctl_indicator_run failed"));
+    }
+    Ok(())
+}
+
+pub fn run_indicator_with_tray<F>(
+    style: &str,
+    label: &str,
+    x: i32,
+    y: i32,
+    duration_ms: u32,
+    with_tray: bool,
+    on_action: F,
+) -> Result<()>
+where
+    F: FnMut(i32) + Send + 'static,
+{
+    init_dpi_awareness();
+    let style_id = parse_indicator_style(style)?;
+    let lbl = CString::new(label.replace('\0', " ")).unwrap_or_default();
+    let st = Box::into_raw(Box::new(HotkeyCbState {
+        cb: Arc::new(Mutex::new(Box::new(on_action))),
+    }));
+    let ok = unsafe {
+        winctl_indicator_run_ex(
+            style_id,
+            lbl.as_ptr(),
+            x,
+            y,
+            duration_ms,
+            if with_tray { 1 } else { 0 },
+            Some(hotkey_trampoline),
+            st as *mut c_void,
+        )
+    };
+    unsafe { drop(Box::from_raw(st)) };
+    if ok == 0 {
+        return Err(WinCtlError::win32("winctl_indicator_run_ex failed"));
+    }
+    Ok(())
 }
 
 /* ---------- Global Hotkey Pump ---------- */
