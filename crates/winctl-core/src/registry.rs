@@ -157,7 +157,8 @@ pub fn load_registry() -> Result<RegistryDocument> {
         return Ok(RegistryDocument::default());
     }
     let raw = fs::read_to_string(&path)?;
-    let doc: RegistryDocument = serde_json::from_str(&raw)
+    let clean = raw.trim_start_matches('\u{FEFF}');
+    let doc: RegistryDocument = serde_json::from_str(clean)
         .map_err(|e| WinCtlError::invalid(format!("corrupt registry {}: {e}", path.display())))?;
     Ok(doc)
 }
@@ -629,6 +630,17 @@ pub fn dispatch_handler_chain(
         cmd.env("WINCTL_ATTACHMENT", att);
         cmd.env("WINCTL_PREV_TITLE", prev_title);
         cmd.env("WINCTL_PREV_EXE", prev_exe);
+        if let Ok(exe_path) = std::env::current_exe() {
+            cmd.env("WINCTL_EXE", &exe_path);
+            if let Some(exe_dir) = exe_path.parent() {
+                let cur_path = std::env::var_os("PATH").unwrap_or_default();
+                let mut paths = vec![exe_dir.to_path_buf()];
+                paths.extend(std::env::split_paths(&cur_path));
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("PATH", joined);
+                }
+            }
+        }
         for (k, v) in &entry.env {
             cmd.env(k, v);
         }

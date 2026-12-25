@@ -289,11 +289,86 @@ pub fn install_indicator_handler_hooks() {
     }
 }
 
+fn split_shell_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in s.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 pub fn dispatch_prompt_payload(
     explicit_handler: Option<&str>,
     payload: &mut PromptResult,
     show_brief_hud: bool,
 ) -> Result<()> {
+    // Fast native path: typing `/cmd ...` or `winctl ...` runs winctl directly in milliseconds
+    let trimmed = payload.text.trim();
+    let direct_cmd = trimmed
+        .strip_prefix('/')
+        .or_else(|| trimmed.strip_prefix("winctl "))
+        .map(str::trim);
+    if let Some(cmd_line) = direct_cmd.filter(|s| !s.is_empty()) {
+        if let Ok(exe) = std::env::current_exe() {
+            let args = split_shell_args(cmd_line);
+            let t0 = std::time::Instant::now();
+            let out = std::process::Command::new(exe)
+                .arg("--no-daemon")
+                .args(&args)
+                .output();
+            let ms = t0.elapsed().as_millis() as u64;
+            match out {
+                Ok(o) => {
+                    let stdout_s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    let stderr_s = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    let msg = if !stdout_s.is_empty() {
+                        stdout_s
+                    } else if !stderr_s.is_empty() {
+                        stderr_s
+                    } else if o.status.success() {
+                        "ok".to_string()
+                    } else {
+                        format!("exit code {}", o.status.code().unwrap_or(-1))
+                    };
+                    payload.handler_used = Some("winctl".to_string());
+                    payload.handler_output = Some(msg.clone());
+                    if show_brief_hud {
+                        show_hud_async(&format!("winctl ({ms}ms)"), &msg, 6500, -1, -1);
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    let msg = format!("winctl exec error: {e}");
+                    payload.handler_used = Some("winctl".to_string());
+                    payload.handler_output = Some(msg.clone());
+                    if show_brief_hud {
+                        show_hud_async("winctl · error", &msg, 5000, -1, -1);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     let resolved = resolve_handler_chain(explicit_handler).unwrap_or_default();
     if show_brief_hud && !resolved.is_empty() {
         let first = &resolved[0];
