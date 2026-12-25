@@ -17,6 +17,7 @@ use crate::input::{
     foreground_scroll, foreground_type_unicode,
 };
 use crate::logging::{append_audit, log_file_path};
+use crate::policy;
 use crate::protocol::{
     ActionResult, BatchResult, BatchStepResult, DoctorReport, EventKind, InputMode, MouseButton,
     Request, Response, Snapshot, WaitResult, WatchOptions, WindowTarget,
@@ -25,7 +26,8 @@ use crate::registry;
 use crate::uia::UiaWorker;
 use crate::win32::{
     check_elevation_compat, close_window, current_process_elevated, focus_window,
-    init_dpi_awareness, launch_program, list_windows, resolve_target, virtual_screen_rect,
+    init_dpi_awareness, launch_program, list_windows, open_native, resolve_target,
+    set_window_bounds, set_window_state, virtual_screen_rect,
 };
 
 pub const ABI_VERSION: u32 = 1;
@@ -135,11 +137,25 @@ impl Engine {
             }
             Request::Focus { target } => Ok(serde_json::to_value(focus_window(&target)?).unwrap()),
             Request::Close { target } => Ok(serde_json::to_value(close_window(&target)?).unwrap()),
+            Request::WindowState { target, state } => {
+                Ok(serde_json::to_value(set_window_state(&target, &state)?).unwrap())
+            }
+            Request::WindowBounds { target, x, y, w, h } => {
+                Ok(serde_json::to_value(set_window_bounds(&target, x, y, w, h)?).unwrap())
+            }
+            Request::Open { target } => {
+                policy::enforce_open(&target)?;
+                open_native(&target)?;
+                Ok(json!({ "opened": target }))
+            }
             Request::Launch {
                 program,
                 args,
                 wait_ms,
-            } => Ok(serde_json::to_value(launch_program(&program, &args, wait_ms)?).unwrap()),
+            } => {
+                policy::enforce_launch(&program, &args)?;
+                Ok(serde_json::to_value(launch_program(&program, &args, wait_ms)?).unwrap())
+            }
             Request::Snapshot {
                 target,
                 interactive,
@@ -232,7 +248,10 @@ impl Engine {
                     foreground_drag(win.hwnd, from_x, from_y, to_x, to_y, duration_ms, force)?;
                 Ok(serde_json::to_value(res).unwrap())
             }
-            Request::Navigate { url, cdp } => cdp_navigate(&cdp, &url),
+            Request::Navigate { url, cdp } => {
+                policy::enforce_navigate(&url)?;
+                cdp_navigate(&cdp, &url)
+            }
             Request::Eval { expr, cdp } => cdp_eval(&cdp, &expr),
             Request::Shot {
                 target,
@@ -410,6 +429,27 @@ impl Engine {
             Request::AuthRevoke { code, force } => {
                 self.auth.revoke(code.as_deref(), force)?;
                 Ok(json!({ "revoked": true }))
+            }
+            /* --- Hard Runtime Policy --- */
+            Request::PolicyShow => Ok(serde_json::to_value(policy::load_policy()).unwrap()),
+            Request::PolicySet { patch, passkey } => {
+                self.auth
+                    .require_authorized("policy_set", passkey.as_deref())?;
+                Ok(serde_json::to_value(policy::apply_patch(patch)?).unwrap())
+            }
+            Request::PolicyReset { passkey } => {
+                self.auth
+                    .require_authorized("policy_reset", passkey.as_deref())?;
+                Ok(serde_json::to_value(policy::reset_policy()?).unwrap())
+            }
+            Request::PolicyExport { out } => {
+                let p = out.as_deref().map(std::path::Path::new);
+                Ok(serde_json::to_value(policy::export_policy(p)?).unwrap())
+            }
+            Request::PolicyImport { json, passkey } => {
+                self.auth
+                    .require_authorized("policy_import", passkey.as_deref())?;
+                Ok(serde_json::to_value(policy::import_policy(&json)?).unwrap())
             }
         }
     }
@@ -840,6 +880,9 @@ pub fn request_op_name(req: &Request) -> &'static str {
         Request::CdpTargets { .. } => "cdp_targets",
         Request::Focus { .. } => "focus",
         Request::Close { .. } => "close",
+        Request::WindowState { .. } => "window_state",
+        Request::WindowBounds { .. } => "window_bounds",
+        Request::Open { .. } => "open",
         Request::Launch { .. } => "launch",
         Request::Snapshot { .. } => "snapshot",
         Request::Click { .. } => "click",
@@ -881,5 +924,10 @@ pub fn request_op_name(req: &Request) -> &'static str {
         Request::AuthUnlock { .. } => "auth_unlock",
         Request::AuthLock => "auth_lock",
         Request::AuthRevoke { .. } => "auth_revoke",
+        Request::PolicyShow => "policy_show",
+        Request::PolicySet { .. } => "policy_set",
+        Request::PolicyReset { .. } => "policy_reset",
+        Request::PolicyExport { .. } => "policy_export",
+        Request::PolicyImport { .. } => "policy_import",
     }
 }

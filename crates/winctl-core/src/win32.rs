@@ -1,10 +1,11 @@
-use std::ffi::c_void;
+use std::ffi::{OsStr, c_void};
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -15,11 +16,13 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
     IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_CLOSE,
+    SM_YVIRTUALSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE,
 };
 
 use crate::error::{ErrorCode, Result, WinCtlError};
@@ -379,6 +382,86 @@ pub fn close_window(target: &WindowTarget) -> Result<WindowInfo> {
         PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0))?;
     }
     Ok(win)
+}
+
+pub fn set_window_state(target: &WindowTarget, state: &str) -> Result<WindowInfo> {
+    let win = resolve_target(target)?;
+    check_elevation_compat(&win)?;
+    let hwnd = hwnd_from_u64(win.hwnd);
+    let cmd = match state.trim().to_ascii_lowercase().as_str() {
+        "maximize" | "max" => SW_MAXIMIZE,
+        "minimize" | "min" => SW_MINIMIZE,
+        "restore" | "normal" => SW_RESTORE,
+        _ => return Err(WinCtlError::invalid("state must be maximize, minimize, or restore")),
+    };
+    unsafe {
+        let _ = ShowWindow(hwnd, cmd);
+    }
+    Ok(inspect_window(hwnd).unwrap_or(win))
+}
+
+pub fn set_window_bounds(
+    target: &WindowTarget,
+    x: Option<i32>,
+    y: Option<i32>,
+    w: Option<i32>,
+    h: Option<i32>,
+) -> Result<WindowInfo> {
+    let win = resolve_target(target)?;
+    check_elevation_compat(&win)?;
+    let hwnd = hwnd_from_u64(win.hwnd);
+    let has_pos = x.is_some() || y.is_some();
+    let has_size = w.is_some() || h.is_some();
+    let mut flags = SWP_SHOWWINDOW;
+    if !has_pos {
+        flags |= SWP_NOMOVE;
+    }
+    if !has_size {
+        flags |= SWP_NOSIZE;
+    }
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            x.unwrap_or(win.rect.x),
+            y.unwrap_or(win.rect.y),
+            w.unwrap_or(win.rect.w),
+            h.unwrap_or(win.rect.h),
+            flags,
+        )?;
+    }
+    Ok(inspect_window(hwnd).unwrap_or(win))
+}
+
+pub fn open_native(target: &str) -> Result<()> {
+    let verb: Vec<u16> = OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let file_w: Vec<u16> = OsStr::new(target)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as isize) <= 32 {
+        return Err(WinCtlError::win32(format!(
+            "ShellExecuteW('open', '{target}') failed (code {})",
+            hinst.0 as isize
+        )));
+    }
+    Ok(())
 }
 
 pub fn launch_program(program: &str, args: &[String], wait_ms: u64) -> Result<WindowInfo> {

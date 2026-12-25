@@ -37,7 +37,8 @@ typedef enum winctl_status {
     WINCTL_ERR_UIA            = 13,
     WINCTL_ERR_CDP            = 14,
     WINCTL_ERR_IO             = 15,
-    WINCTL_ERR_INTERNAL       = 16
+    WINCTL_ERR_INTERNAL       = 16,
+    WINCTL_ERR_POLICY_DENIED  = 17
 } winctl_status_t;
 
 typedef enum winctl_event_kind {

@@ -359,6 +359,24 @@ pub enum Request {
     Close {
         target: WindowTarget,
     },
+    WindowState {
+        target: WindowTarget,
+        state: String,
+    },
+    WindowBounds {
+        target: WindowTarget,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default)]
+        w: Option<i32>,
+        #[serde(default)]
+        h: Option<i32>,
+    },
+    Open {
+        target: String,
+    },
     Launch {
         program: String,
         #[serde(default)]
@@ -630,6 +648,26 @@ pub enum Request {
         code: Option<String>,
         #[serde(default)]
         force: bool,
+    },
+    /* --- Hard Runtime Policy --- */
+    PolicyShow,
+    PolicySet {
+        patch: crate::policy::PolicyPatch,
+        #[serde(default)]
+        passkey: Option<String>,
+    },
+    PolicyReset {
+        #[serde(default)]
+        passkey: Option<String>,
+    },
+    PolicyExport {
+        #[serde(default)]
+        out: Option<String>,
+    },
+    PolicyImport {
+        json: String,
+        #[serde(default)]
+        passkey: Option<String>,
     },
 }
 

@@ -20,6 +20,7 @@ pub enum ErrorCode {
     CdpError,
     IoError,
     Internal,
+    PolicyDenied,
 }
 
 impl ErrorCode {
@@ -41,6 +42,7 @@ impl ErrorCode {
             ErrorCode::CdpError => 14,
             ErrorCode::IoError => 15,
             ErrorCode::Internal => 16,
+            ErrorCode::PolicyDenied => 17,
         }
     }
 }

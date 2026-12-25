@@ -94,6 +94,15 @@ winctl auth unlock --code 123456 --ttl-secs 300
 winctl auth status
 winctl auth lock
 winctl elevate --code 123456 -- net enable Ethernet
+
+# Native window, shell open, and hard binary policy
+winctl open D:\path\to\video.mp4                    # opens in native Windows Media Player / Photos
+winctl open ms-settings:sound                       # opens native Windows Sound Settings
+winctl resize --title "Notepad" --x 100 --y 100 --w 900 --h 600
+winctl state maximize --title "Notepad"
+winctl policy show                                  # default blocks synthetic HTML/browser wrappers
+winctl policy set --require-registered-launch true --passkey 123456
+winctl policy export -o policy.json
 ```
 
 ## C ABI

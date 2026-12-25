@@ -19,6 +19,7 @@ use winctl_core::hardware::{
     WifiNetwork,
 };
 use winctl_core::logging::{init_tracing, read_tail};
+use winctl_core::policy::{PolicyConfig, PolicyPatch};
 use winctl_core::protocol::{
     ActionResult, BatchResult, CdpTarget, DaemonStatus, EventKind, InputMode, MouseButton, Request,
     Response, ShotResult, Snapshot, WaitResult, WatchOptions, WindowInfo, WindowTarget,
@@ -140,7 +141,31 @@ enum Cmd {
         #[command(flatten)]
         target: TargetArgs,
     },
-    /// Launch a program and wait briefly for its window
+    /// Maximize, minimize, or restore a window natively
+    State {
+        #[arg(help = "maximize, minimize, or restore")]
+        state: String,
+        #[command(flatten)]
+        target: TargetArgs,
+    },
+    /// Move and/or resize a window natively via SetWindowPos
+    Resize {
+        #[command(flatten)]
+        target: TargetArgs,
+        #[arg(long, allow_hyphen_values = true)]
+        x: Option<i32>,
+        #[arg(long, allow_hyphen_values = true)]
+        y: Option<i32>,
+        #[arg(long)]
+        w: Option<i32>,
+        #[arg(long)]
+        h: Option<i32>,
+    },
+    /// Open a file, folder, or ms-settings URI with its registered native Windows app
+    Open {
+        target: String,
+    },
+    /// Launch a program and wait briefly for its window (enforced by binary policy)
     Launch {
         program: String,
         #[arg(trailing_var_arg = true)]
@@ -355,6 +380,49 @@ enum Cmd {
         code: String,
         #[arg(trailing_var_arg = true, required = true)]
         args: Vec<String>,
+    },
+    /// Inspect or modify hard runtime policy (passkey-gated when enrolled)
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyCmd {
+    /// Show active runtime policy
+    Show,
+    /// Update hard runtime policy flags or program blocklist
+    Set {
+        #[arg(long)]
+        block_synthetic_web_ui: Option<bool>,
+        #[arg(long)]
+        enforce_native_media_open: Option<bool>,
+        #[arg(long)]
+        require_registered_launch: Option<bool>,
+        #[arg(long)]
+        deny_program: Option<String>,
+        #[arg(long)]
+        allow_program: Option<String>,
+        #[arg(long, env = "WINCTL_PASSKEY")]
+        passkey: Option<String>,
+    },
+    /// Reset policy to strict defaults
+    Reset {
+        #[arg(long, env = "WINCTL_PASSKEY")]
+        passkey: Option<String>,
+    },
+    /// Export policy JSON to stdout or file
+    Export {
+        #[arg(short, long)]
+        out: Option<String>,
+    },
+    /// Import policy JSON from file or stdin
+    Import {
+        #[arg(short, long)]
+        file: Option<String>,
+        #[arg(long, env = "WINCTL_PASSKEY")]
+        passkey: Option<String>,
     },
 }
 
@@ -766,6 +834,62 @@ fn run(cli: Cli, pipe: &str) -> Result<(), WinCtlError> {
             }
             Ok(())
         }
+        Cmd::State { state, target } => {
+            let win: WindowInfo = unwrap_data(exec_req(
+                &cli,
+                pipe,
+                Request::WindowState {
+                    target: target.to_target()?,
+                    state: state.clone(),
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&win).unwrap());
+            } else {
+                println!(
+                    "{} {} \"{}\" [{},{} {}x{}]",
+                    state, win.hwnd_hex, win.title, win.rect.x, win.rect.y, win.rect.w, win.rect.h
+                );
+            }
+            Ok(())
+        }
+        Cmd::Resize { target, x, y, w, h } => {
+            let win: WindowInfo = unwrap_data(exec_req(
+                &cli,
+                pipe,
+                Request::WindowBounds {
+                    target: target.to_target()?,
+                    x: *x,
+                    y: *y,
+                    w: *w,
+                    h: *h,
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&win).unwrap());
+            } else {
+                println!(
+                    "bounds {} \"{}\" [{},{} {}x{}]",
+                    win.hwnd_hex, win.title, win.rect.x, win.rect.y, win.rect.w, win.rect.h
+                );
+            }
+            Ok(())
+        }
+        Cmd::Open { target } => {
+            let val: serde_json::Value = unwrap_data(exec_req(
+                &cli,
+                pipe,
+                Request::Open {
+                    target: target.clone(),
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&val).unwrap());
+            } else {
+                println!("opened natively: {target}");
+            }
+            Ok(())
+        }
         Cmd::Launch {
             program,
             args,
@@ -1128,6 +1252,87 @@ fn run(cli: Cli, pipe: &str) -> Result<(), WinCtlError> {
         Cmd::Registry { action } => handle_registry(&cli, pipe, action),
         Cmd::Auth { action } => handle_auth(&cli, pipe, action),
         Cmd::Elevate { code, args } => handle_elevate(&cli, pipe, code, args),
+        Cmd::Policy { action } => handle_policy(&cli, pipe, action),
+    }
+}
+
+fn handle_policy(cli: &Cli, pipe: &str, action: &PolicyCmd) -> Result<(), WinCtlError> {
+    match action {
+        PolicyCmd::Show => {
+            let cfg: PolicyConfig = unwrap_data(exec_req(cli, pipe, Request::PolicyShow)?)?;
+            println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
+            Ok(())
+        }
+        PolicyCmd::Set {
+            block_synthetic_web_ui,
+            enforce_native_media_open,
+            require_registered_launch,
+            deny_program,
+            allow_program,
+            passkey,
+        } => {
+            let patch = PolicyPatch {
+                block_synthetic_web_ui: *block_synthetic_web_ui,
+                enforce_native_media_open: *enforce_native_media_open,
+                require_registered_launch: *require_registered_launch,
+                add_denied_program: deny_program.clone(),
+                remove_denied_program: allow_program.clone(),
+            };
+            let cfg: PolicyConfig = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::PolicySet {
+                    patch,
+                    passkey: passkey.clone(),
+                },
+            )?)?;
+            println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
+            Ok(())
+        }
+        PolicyCmd::Reset { passkey } => {
+            let cfg: PolicyConfig = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::PolicyReset {
+                    passkey: passkey.clone(),
+                },
+            )?)?;
+            println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
+            Ok(())
+        }
+        PolicyCmd::Export { out } => {
+            let cfg: PolicyConfig = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::PolicyExport { out: out.clone() },
+            )?)?;
+            if out.is_some() && !cli.json {
+                println!("exported policy to {}", out.as_deref().unwrap_or(""));
+            } else {
+                println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
+            }
+            Ok(())
+        }
+        PolicyCmd::Import { file, passkey } => {
+            let raw = match file {
+                Some(p) => std::fs::read_to_string(p)?,
+                None => {
+                    let mut buf = String::new();
+                    io::stdin().read_to_string(&mut buf)?;
+                    buf
+                }
+            };
+            let cfg: PolicyConfig = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::PolicyImport {
+                    json: raw,
+                    passkey: passkey.clone(),
+                },
+            )?)?;
+            println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
+            Ok(())
+        }
     }
 }
 
