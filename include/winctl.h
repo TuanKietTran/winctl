@@ -166,6 +166,43 @@ WINCTL_API winctl_stream_t* winctl_watch_start(
 
 WINCTL_API winctl_status_t winctl_watch_stop(winctl_stream_t* stream);
 
+/* Native hardware / firmware fast paths */
+WINCTL_API winctl_status_t winctl_audio_volume(
+    winctl_ctx_t* ctx,
+    uint32_t level_pct,
+    const char* device_filter_utf8,
+    char** out_json_utf8
+);
+
+WINCTL_API winctl_status_t winctl_display_brightness(
+    winctl_ctx_t* ctx,
+    uint32_t display_index,
+    uint32_t level_pct,
+    const char* method_utf8,
+    char** out_json_utf8
+);
+
+WINCTL_API winctl_status_t winctl_wifi_status(
+    winctl_ctx_t* ctx,
+    char** out_json_utf8
+);
+
+WINCTL_API winctl_status_t winctl_net_list(
+    winctl_ctx_t* ctx,
+    int include_loopback,
+    char** out_json_utf8
+);
+
+/* Controller passkey elevation gate (RFC 6238 TOTP) */
+WINCTL_API winctl_status_t winctl_auth_unlock(
+    winctl_ctx_t* ctx,
+    const char* totp_code_utf8,
+    uint64_t ttl_secs,
+    char** out_json_utf8
+);
+
+WINCTL_API winctl_status_t winctl_auth_lock(winctl_ctx_t* ctx);
+
 #ifdef __cplusplus
 }
 #endif

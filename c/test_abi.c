@@ -88,6 +88,27 @@ int main(void) {
         return 8;
     }
 
+    /* Native hardware C ABI smoke (Wi-Fi + NICs) */
+    st = winctl_wifi_status(ctx, &resp);
+    if (st != WINCTL_OK || !resp || resp[0] != '[') {
+        fprintf(stderr, "winctl_wifi_status failed: status=%d err=%s\n", st, winctl_last_error(ctx));
+        winctl_string_free(resp);
+        winctl_destroy(ctx);
+        return 9;
+    }
+    winctl_string_free(resp);
+    resp = NULL;
+
+    st = winctl_net_list(ctx, 0, &resp);
+    if (st != WINCTL_OK || !resp || resp[0] != '[') {
+        fprintf(stderr, "winctl_net_list failed: status=%d err=%s\n", st, winctl_last_error(ctx));
+        winctl_string_free(resp);
+        winctl_destroy(ctx);
+        return 10;
+    }
+    winctl_string_free(resp);
+    resp = NULL;
+
     winctl_destroy(ctx);
     printf("c_abi_test ok: abi=%u windows_json_bytes=%zu events_seen=%ld\n",
            ver, win_json_len, (long)g_event_count);

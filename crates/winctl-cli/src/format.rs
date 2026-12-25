@@ -1,8 +1,14 @@
+use winctl_core::auth::{AuthStatus, EnrollResult, UnlockResult};
+use winctl_core::hardware::{
+    AudioEndpoint, BrightnessSetResult, DisplayInfo, NetAdapter, VcpValue, WifiInterface,
+    WifiNetwork,
+};
 use winctl_core::logging::AuditRecord;
 use winctl_core::protocol::{
     ActionResult, BatchResult, CdpTarget, DaemonStatus, DesktopEvent, DoctorReport, ShotResult,
     Snapshot, WaitResult, WindowInfo,
 };
+use winctl_core::registry::{ImportResult, RegistryEntry, ToolRunResult};
 
 pub fn format_windows(wins: &[WindowInfo]) -> String {
     let mut out = String::new();
@@ -267,6 +273,189 @@ pub fn format_logs(records: &[AuditRecord]) -> String {
         ));
     }
     out
+}
+
+pub fn format_audio_list(eps: &[AudioEndpoint]) -> String {
+    let mut out = String::new();
+    for e in eps {
+        out.push_str(&format!(
+            "{} [{:<7}] {:>3}% ({:>6.1} dB) {} {}\n",
+            if e.default { "*" } else { " " },
+            e.flow,
+            e.volume_pct,
+            e.volume_db,
+            if e.muted { "MUTED" } else { "     " },
+            e.name
+        ));
+    }
+    out
+}
+
+pub fn format_audio_one(e: &AudioEndpoint) -> String {
+    format!(
+        "{} [{}] {}% ({:.1} dB) muted={}",
+        e.name, e.flow, e.volume_pct, e.volume_db, e.muted
+    )
+}
+
+pub fn format_displays(ds: &[DisplayInfo]) -> String {
+    let mut out = String::new();
+    for d in ds {
+        let caps = format!(
+            "ddcci={} lcd={} gamma={}%",
+            d.ddcci_supported, d.lcd_supported, d.gamma_pct
+        );
+        out.push_str(&format!(
+            "{} #{} {} [{}x{} @{},{}] brightness={}% ({}) {}\n",
+            if d.primary { "*" } else { " " },
+            d.index,
+            d.device_name,
+            d.rect.w,
+            d.rect.h,
+            d.rect.x,
+            d.rect.y,
+            d.brightness_pct,
+            caps,
+            d.description
+        ));
+    }
+    out
+}
+
+pub fn format_brightness_set(b: &BrightnessSetResult) -> String {
+    format!("display #{} brightness={}% via {}", b.index, b.level, b.method)
+}
+
+pub fn format_vcp(v: &VcpValue) -> String {
+    format!(
+        "display #{} VCP 0x{:02X} cur={} max={}",
+        v.index, v.code, v.current, v.max
+    )
+}
+
+pub fn format_wifi_status(ifaces: &[WifiInterface]) -> String {
+    if ifaces.is_empty() {
+        return "no Wi-Fi interfaces found\n".to_string();
+    }
+    let mut out = String::new();
+    for w in ifaces {
+        out.push_str(&format!(
+            "{} [{}] ssid=\"{}\" sig={}% phy={} ch={} rx={}k tx={}k radio=sw:{:?}/hw:{:?}\n",
+            w.description,
+            w.state,
+            w.ssid,
+            w.signal_pct,
+            w.phy,
+            w.channel,
+            w.rx_kbps,
+            w.tx_kbps,
+            w.radio_sw_on,
+            w.radio_hw_on
+        ));
+    }
+    out
+}
+
+pub fn format_wifi_networks(nets: &[WifiNetwork]) -> String {
+    let mut out = String::new();
+    for n in nets {
+        out.push_str(&format!(
+            "{} {:>3}% {:<4} {:<32} profile=\"{}\"\n",
+            if n.connected { "*" } else { " " },
+            n.signal_pct,
+            if n.secured { "sec" } else { "open" },
+            truncate(&n.ssid, 32),
+            n.profile
+        ));
+    }
+    out
+}
+
+pub fn format_net_list(adapters: &[NetAdapter]) -> String {
+    let mut out = String::new();
+    for a in adapters {
+        out.push_str(&format!(
+            "#{:<2} {:<24} [{:<8}] {:<12} {:>6}Mbps {:<15} {:<17} {}\n",
+            a.if_index,
+            truncate(&a.name, 24),
+            a.kind,
+            a.status,
+            a.tx_mbps,
+            a.ipv4,
+            a.mac,
+            truncate(&a.description, 44)
+        ));
+    }
+    out
+}
+
+pub fn format_registry_list(entries: &[RegistryEntry]) -> String {
+    if entries.is_empty() {
+        return "registry is empty\n".to_string();
+    }
+    let mut out = String::new();
+    for e in entries {
+        let target = e
+            .command
+            .as_deref()
+            .or(e.url.as_deref())
+            .map(|s| truncate(s, 44))
+            .unwrap_or_else(|| {
+                e.cdp_port
+                    .map(|p| format!("cdp:{p}"))
+                    .unwrap_or_default()
+            });
+        out.push_str(&format!(
+            "{} {:<18} [{:<7}] {}{} {}\n",
+            if e.enabled { "*" } else { "-" },
+            truncate(&e.name, 18),
+            format!("{:?}", e.kind).to_ascii_lowercase(),
+            if e.requires_elevation { "[elev] " } else { "" },
+            target,
+            if e.tags.is_empty() {
+                String::new()
+            } else {
+                format!("tags={}", e.tags.join(","))
+            }
+        ));
+    }
+    out
+}
+
+pub fn format_tool_run(r: &ToolRunResult) -> String {
+    format!(
+        "ran '{}' exit={} ({}ms)\n{}{}",
+        r.name, r.exit_code, r.elapsed_ms, r.stdout, r.stderr
+    )
+}
+
+pub fn format_import(r: &ImportResult) -> String {
+    format!("imported {} entries (mode={}, total={})", r.imported, r.mode, r.total)
+}
+
+pub fn format_auth_status(s: &AuthStatus) -> String {
+    format!(
+        "enrolled={} account={}:{} unlocked={} lease_rem={}s failed={} lockout={}s store={}",
+        s.enrolled,
+        s.issuer,
+        s.account,
+        s.unlocked,
+        s.lease_remaining_secs,
+        s.failed_attempts,
+        s.locked_out_secs,
+        s.storage_path
+    )
+}
+
+pub fn format_enroll(e: &EnrollResult) -> String {
+    format!(
+        "passkey enrolled (DPAPI sealed)\nissuer={} account={} digits={} period={}s\nsecret_base32={}\notpauth_uri={}\nstore={}",
+        e.issuer, e.account, e.digits, e.period_secs, e.secret_base32, e.otpauth_uri, e.storage_path
+    )
+}
+
+pub fn format_unlock(u: &UnlockResult) -> String {
+    format!("unlocked={} ttl={}s expires_ms={}", u.unlocked, u.ttl_secs, u.expires_ms)
 }
 
 fn truncate(s: &str, max: usize) -> String {

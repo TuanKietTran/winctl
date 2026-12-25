@@ -1,17 +1,30 @@
 mod daemon;
 mod format;
 
+use std::collections::BTreeMap;
 use std::io::{self, Read};
+use std::os::windows::ffi::OsStrExt;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use windows::core::PCWSTR;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+use winctl_core::auth::{AuthStatus, EnrollResult, UnlockResult};
 use winctl_core::engine::Engine;
 use winctl_core::error::{ErrorCode, WinCtlError};
+use winctl_core::hardware::{
+    AudioEndpoint, BrightnessSetResult, DisplayInfo, NetAdapter, VcpValue, WifiInterface,
+    WifiNetwork,
+};
 use winctl_core::logging::{init_tracing, read_tail};
 use winctl_core::protocol::{
     ActionResult, BatchResult, CdpTarget, DaemonStatus, EventKind, InputMode, MouseButton, Request,
     Response, ShotResult, Snapshot, WaitResult, WatchOptions, WindowInfo, WindowTarget,
+};
+use winctl_core::registry::{
+    EntryKind, ImportResult, RegistryDocument, RegistryEntry, ToolRunResult,
 };
 use winctl_core::win32::parse_hwnd;
 
@@ -305,6 +318,254 @@ enum Cmd {
         tail: usize,
         #[arg(long)]
         level: Option<String>,
+    },
+    /// Native sound card / WASAPI Core Audio control
+    Audio {
+        #[command(subcommand)]
+        action: AudioCmd,
+    },
+    /// Native display brightness (DDC/CI, LCD IOCTL, GPU Gamma LUT) and VCP registers
+    Display {
+        #[command(subcommand)]
+        action: DisplayCmd,
+    },
+    /// Native Wi-Fi WLAN firmware control
+    Wifi {
+        #[command(subcommand)]
+        action: WifiCmd,
+    },
+    /// Native Ethernet / NIC inspection and SetupAPI enable/disable
+    Net {
+        #[command(subcommand)]
+        action: NetCmd,
+    },
+    /// Register, store, run, import, and export services, proxies, tools, and CDP endpoints
+    Registry {
+        #[command(subcommand)]
+        action: Box<RegistryCmd>,
+    },
+    /// Controller passkey (RFC 6238 TOTP, Windows DPAPI sealed) for elevation gating
+    Auth {
+        #[command(subcommand)]
+        action: AuthCmd,
+    },
+    /// Verify passkey then run a winctl subcommand elevated via Windows UAC (runas)
+    Elevate {
+        #[arg(long, env = "WINCTL_PASSKEY", help = "6-digit TOTP code from authenticator")]
+        code: String,
+        #[arg(trailing_var_arg = true, required = true)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AudioCmd {
+    /// List active audio endpoints (render and optional capture)
+    List {
+        #[arg(long)]
+        capture: bool,
+    },
+    /// Set master volume (0..100) on default or matching endpoint
+    Volume {
+        level: u32,
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long)]
+        capture: bool,
+    },
+    /// Set mute state: on, off, or toggle
+    Mute {
+        mode: String,
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long)]
+        capture: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DisplayCmd {
+    /// List physical displays, DDC/CI, LCD IOCTL, and gamma status
+    List,
+    /// Set display brightness (0..100) via auto, ddcci, lcd, or gamma
+    Brightness {
+        level: u32,
+        #[arg(long, default_value_t = 0)]
+        index: u32,
+        #[arg(long, default_value = "auto")]
+        method: String,
+    },
+    /// Read a raw DDC/CI VCP register (hex 0x10 or decimal)
+    VcpGet {
+        code: String,
+        #[arg(long, default_value_t = 0)]
+        index: u32,
+    },
+    /// Write a raw DDC/CI VCP register (passkey-gated when enrolled)
+    VcpSet {
+        code: String,
+        value: u32,
+        #[arg(long, default_value_t = 0)]
+        index: u32,
+        #[arg(long, env = "WINCTL_PASSKEY")]
+        passkey: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum WifiCmd {
+    /// Query native WLAN interface status, SSID, PHY, signal, and radio state
+    Status,
+    /// List visible Wi-Fi networks (--scan triggers hardware scan)
+    Networks {
+        #[arg(long)]
+        scan: bool,
+    },
+    /// Connect to a saved Wi-Fi profile (passkey-gated when enrolled)
+    Connect {
+        profile: String,
+        #[arg(long, env = "WINCTL_PASSKEY")]
+        passkey: Option<String>,
+    },
+    /// Disconnect active Wi-Fi association (passkey-gated when enrolled)
+    Disconnect {
+        #[arg(long, env = "WINCTL_PASSKEY")]
+        passkey: Option<String>,
+    },
+    /// Toggle Wi-Fi software radio state: on or off (passkey-gated)
+    Radio {
+        state: String,
+        #[arg(long, env = "WINCTL_PASSKEY")]
+        passkey: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum NetCmd {
+    /// List Ethernet, Wi-Fi, and virtual network adapters with counters
+    List {
+        #[arg(long)]
+        loopback: bool,
+    },
+    /// Enable a network adapter via SetupAPI (requires elevation + passkey if enrolled)
+    Enable {
+        adapter: String,
+        #[arg(long, env = "WINCTL_PASSKEY")]
+        passkey: Option<String>,
+    },
+    /// Disable a network adapter via SetupAPI (requires elevation + passkey if enrolled)
+    Disable {
+        adapter: String,
+        #[arg(long, env = "WINCTL_PASSKEY")]
+        passkey: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RegistryCmd {
+    /// Register or update a service, proxy, tool, or CDP endpoint
+    Add {
+        #[arg(long)]
+        name: String,
+        #[arg(long, help = "service, proxy, tool, or cdp")]
+        kind: String,
+        #[arg(long)]
+        command: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        args: Vec<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        cdp_port: Option<u16>,
+        #[arg(long)]
+        proxy: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        no_proxy: Vec<String>,
+        #[arg(long = "env", help = "KEY=VALUE pairs (repeatable)")]
+        env_pairs: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
+        #[arg(long)]
+        requires_elevation: bool,
+        #[arg(long)]
+        disabled: bool,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// List registered entries
+    List {
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Inspect one registered entry
+    Get { name: String },
+    /// Remove a registered entry
+    Rm { name: String },
+    /// Set or clear default proxy name
+    DefaultProxy { name: Option<String> },
+    /// Export registry to stdout or file (secrets redacted by default)
+    Export {
+        #[arg(short, long)]
+        out: Option<String>,
+        #[arg(long)]
+        include_secrets: bool,
+    },
+    /// Import registry JSON from file or stdin
+    Import {
+        #[arg(short, long)]
+        file: Option<String>,
+        #[arg(long, help = "Replace entire registry instead of merging")]
+        replace: bool,
+    },
+    /// Execute a registered tool/service with its stored env and proxy
+    Run {
+        name: String,
+        #[arg(long, env = "WINCTL_PASSKEY")]
+        passkey: Option<String>,
+        #[arg(trailing_var_arg = true)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthCmd {
+    /// Show passkey enrollment and elevation lease status
+    Status,
+    /// Generate (or import via --secret) a TOTP passkey sealed with DPAPI for any authenticator
+    Enroll {
+        #[arg(long, default_value = "winctl")]
+        issuer: String,
+        #[arg(long, default_value = "controller")]
+        account: String,
+        #[arg(long, help = "Optional existing Base32 secret from third-party authenticator")]
+        secret: Option<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Verify a 6-digit TOTP code from your authenticator
+    Verify {
+        #[arg(long)]
+        code: String,
+    },
+    /// Unlock a time-bounded elevation lease in daemon memory
+    Unlock {
+        #[arg(long)]
+        code: String,
+        #[arg(long, default_value_t = 300)]
+        ttl_secs: u64,
+    },
+    /// Immediately revoke active elevation lease
+    Lock,
+    /// Remove enrolled passkey
+    Revoke {
+        #[arg(long)]
+        code: Option<String>,
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -860,6 +1121,589 @@ fn run(cli: Cli, pipe: &str) -> Result<(), WinCtlError> {
                 ))
             }
         }
+        Cmd::Audio { action } => handle_audio(&cli, pipe, action),
+        Cmd::Display { action } => handle_display(&cli, pipe, action),
+        Cmd::Wifi { action } => handle_wifi(&cli, pipe, action),
+        Cmd::Net { action } => handle_net(&cli, pipe, action),
+        Cmd::Registry { action } => handle_registry(&cli, pipe, action),
+        Cmd::Auth { action } => handle_auth(&cli, pipe, action),
+        Cmd::Elevate { code, args } => handle_elevate(&cli, pipe, code, args),
+    }
+}
+
+fn handle_audio(cli: &Cli, pipe: &str, action: &AudioCmd) -> Result<(), WinCtlError> {
+    match action {
+        AudioCmd::List { capture } => {
+            let eps: Vec<AudioEndpoint> =
+                unwrap_data(exec_req(cli, pipe, Request::AudioList { capture: *capture })?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&eps).unwrap());
+            } else {
+                print!("{}", format::format_audio_list(&eps));
+            }
+            Ok(())
+        }
+        AudioCmd::Volume {
+            level,
+            device,
+            capture,
+        } => {
+            let ep: AudioEndpoint = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::AudioVolume {
+                    level: *level,
+                    device: device.clone(),
+                    capture: *capture,
+                },
+            )?)?;
+            print_val(cli.json, &ep, format::format_audio_one);
+            Ok(())
+        }
+        AudioCmd::Mute {
+            mode,
+            device,
+            capture,
+        } => {
+            let ep: AudioEndpoint = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::AudioMute {
+                    mode: mode.clone(),
+                    device: device.clone(),
+                    capture: *capture,
+                },
+            )?)?;
+            print_val(cli.json, &ep, format::format_audio_one);
+            Ok(())
+        }
+    }
+}
+
+fn handle_display(cli: &Cli, pipe: &str, action: &DisplayCmd) -> Result<(), WinCtlError> {
+    match action {
+        DisplayCmd::List => {
+            let ds: Vec<DisplayInfo> =
+                unwrap_data(exec_req(cli, pipe, Request::DisplayList)?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&ds).unwrap());
+            } else {
+                print!("{}", format::format_displays(&ds));
+            }
+            Ok(())
+        }
+        DisplayCmd::Brightness {
+            level,
+            index,
+            method,
+        } => {
+            let res: BrightnessSetResult = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::DisplayBrightness {
+                    index: *index,
+                    level: *level,
+                    method: method.clone(),
+                },
+            )?)?;
+            print_val(cli.json, &res, format::format_brightness_set);
+            Ok(())
+        }
+        DisplayCmd::VcpGet { code, index } => {
+            let c = parse_u8_code(code)?;
+            let res: VcpValue = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::DisplayVcpGet {
+                    index: *index,
+                    code: c,
+                },
+            )?)?;
+            print_val(cli.json, &res, format::format_vcp);
+            Ok(())
+        }
+        DisplayCmd::VcpSet {
+            code,
+            value,
+            index,
+            passkey,
+        } => {
+            let c = parse_u8_code(code)?;
+            let res: VcpValue = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::DisplayVcpSet {
+                    index: *index,
+                    code: c,
+                    value: *value,
+                    passkey: passkey.clone(),
+                },
+            )?)?;
+            print_val(cli.json, &res, format::format_vcp);
+            Ok(())
+        }
+    }
+}
+
+fn handle_wifi(cli: &Cli, pipe: &str, action: &WifiCmd) -> Result<(), WinCtlError> {
+    match action {
+        WifiCmd::Status => {
+            let ifaces: Vec<WifiInterface> =
+                unwrap_data(exec_req(cli, pipe, Request::WifiStatus)?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&ifaces).unwrap());
+            } else {
+                print!("{}", format::format_wifi_status(&ifaces));
+            }
+            Ok(())
+        }
+        WifiCmd::Networks { scan } => {
+            let nets: Vec<WifiNetwork> =
+                unwrap_data(exec_req(cli, pipe, Request::WifiNetworks { scan: *scan })?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&nets).unwrap());
+            } else {
+                print!("{}", format::format_wifi_networks(&nets));
+            }
+            Ok(())
+        }
+        WifiCmd::Connect { profile, passkey } => {
+            let val: serde_json::Value = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::WifiConnect {
+                    profile: profile.clone(),
+                    passkey: passkey.clone(),
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&val).unwrap());
+            } else {
+                println!("wifi connecting to '{profile}'");
+            }
+            Ok(())
+        }
+        WifiCmd::Disconnect { passkey } => {
+            let val: serde_json::Value = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::WifiDisconnect {
+                    passkey: passkey.clone(),
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&val).unwrap());
+            } else {
+                println!("wifi disconnected");
+            }
+            Ok(())
+        }
+        WifiCmd::Radio { state, passkey } => {
+            let enable = match state.to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" | "enable" => true,
+                "off" | "0" | "false" | "disable" => false,
+                _ => return Err(WinCtlError::invalid("radio state must be on or off")),
+            };
+            let val: serde_json::Value = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::WifiRadio {
+                    enable,
+                    passkey: passkey.clone(),
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&val).unwrap());
+            } else {
+                println!("wifi radio={}", if enable { "on" } else { "off" });
+            }
+            Ok(())
+        }
+    }
+}
+
+fn handle_net(cli: &Cli, pipe: &str, action: &NetCmd) -> Result<(), WinCtlError> {
+    match action {
+        NetCmd::List { loopback } => {
+            let adapters: Vec<NetAdapter> = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::NetList {
+                    loopback: *loopback,
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&adapters).unwrap());
+            } else {
+                print!("{}", format::format_net_list(&adapters));
+            }
+            Ok(())
+        }
+        NetCmd::Enable { adapter, passkey } => {
+            let val: serde_json::Value = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::NetSetState {
+                    adapter: adapter.clone(),
+                    enable: true,
+                    passkey: passkey.clone(),
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&val).unwrap());
+            } else {
+                println!("enabled adapter '{}'", val["adapter"].as_str().unwrap_or(adapter));
+            }
+            Ok(())
+        }
+        NetCmd::Disable { adapter, passkey } => {
+            let val: serde_json::Value = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::NetSetState {
+                    adapter: adapter.clone(),
+                    enable: false,
+                    passkey: passkey.clone(),
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&val).unwrap());
+            } else {
+                println!("disabled adapter '{}'", val["adapter"].as_str().unwrap_or(adapter));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn handle_registry(cli: &Cli, pipe: &str, action: &RegistryCmd) -> Result<(), WinCtlError> {
+    match action {
+        RegistryCmd::Add {
+            name,
+            kind,
+            command,
+            args,
+            cwd,
+            url,
+            cdp_port,
+            proxy,
+            no_proxy,
+            env_pairs,
+            tags,
+            requires_elevation,
+            disabled,
+            description,
+        } => {
+            let mut env_map = BTreeMap::new();
+            for pair in env_pairs {
+                let Some((k, v)) = pair.split_once('=') else {
+                    return Err(WinCtlError::invalid(format!(
+                        "invalid --env '{pair}'; expected KEY=VALUE"
+                    )));
+                };
+                env_map.insert(k.to_string(), v.to_string());
+            }
+            let entry = RegistryEntry {
+                name: name.clone(),
+                kind: EntryKind::parse(kind)?,
+                command: command.clone(),
+                args: args.clone(),
+                cwd: cwd.clone(),
+                url: url.clone(),
+                cdp_port: *cdp_port,
+                proxy_ref: proxy.clone(),
+                no_proxy: no_proxy.clone(),
+                env: env_map,
+                tags: tags.clone(),
+                requires_elevation: *requires_elevation,
+                enabled: !*disabled,
+                description: description.clone(),
+                updated_ms: 0,
+            };
+            let saved: RegistryEntry =
+                unwrap_data(exec_req(cli, pipe, Request::RegistryAdd { entry })?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&saved).unwrap());
+            } else {
+                println!("registered '{}' ({:?})", saved.name, saved.kind);
+            }
+            Ok(())
+        }
+        RegistryCmd::List { kind, tag } => {
+            let parsed_kind = match kind {
+                Some(k) => Some(EntryKind::parse(k)?),
+                None => None,
+            };
+            let entries: Vec<RegistryEntry> = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::RegistryList {
+                    kind: parsed_kind,
+                    tag: tag.clone(),
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&entries).unwrap());
+            } else {
+                print!("{}", format::format_registry_list(&entries));
+            }
+            Ok(())
+        }
+        RegistryCmd::Get { name } => {
+            let entry: RegistryEntry = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::RegistryGet { name: name.clone() },
+            )?)?;
+            println!("{}", serde_json::to_string_pretty(&entry).unwrap());
+            Ok(())
+        }
+        RegistryCmd::Rm { name } => {
+            let removed: RegistryEntry = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::RegistryRemove { name: name.clone() },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&removed).unwrap());
+            } else {
+                println!("removed '{}'", removed.name);
+            }
+            Ok(())
+        }
+        RegistryCmd::DefaultProxy { name } => {
+            let val: serde_json::Value = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::RegistryDefaultProxy { name: name.clone() },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&val).unwrap());
+            } else {
+                println!("default_proxy={:?}", val["default_proxy"]);
+            }
+            Ok(())
+        }
+        RegistryCmd::Export {
+            out,
+            include_secrets,
+        } => {
+            let doc: RegistryDocument = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::RegistryExport {
+                    out: out.clone(),
+                    include_secrets: *include_secrets,
+                },
+            )?)?;
+            if out.is_some() && !cli.json {
+                println!(
+                    "exported {} entries to {}",
+                    doc.entries.len(),
+                    out.as_deref().unwrap_or("")
+                );
+            } else {
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+            }
+            Ok(())
+        }
+        RegistryCmd::Import { file, replace } => {
+            let raw = match file {
+                Some(p) => std::fs::read_to_string(p)?,
+                None => {
+                    let mut buf = String::new();
+                    io::stdin().read_to_string(&mut buf)?;
+                    buf
+                }
+            };
+            let res: ImportResult = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::RegistryImport {
+                    json: raw,
+                    replace: *replace,
+                },
+            )?)?;
+            print_val(cli.json, &res, format::format_import);
+            Ok(())
+        }
+        RegistryCmd::Run {
+            name,
+            passkey,
+            args,
+        } => {
+            let res: ToolRunResult = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::RegistryRun {
+                    name: name.clone(),
+                    args: args.clone(),
+                    passkey: passkey.clone(),
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&res).unwrap());
+            } else {
+                print!("{}", format::format_tool_run(&res));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn handle_auth(cli: &Cli, pipe: &str, action: &AuthCmd) -> Result<(), WinCtlError> {
+    match action {
+        AuthCmd::Status => {
+            let st: AuthStatus = unwrap_data(exec_req(cli, pipe, Request::AuthStatus)?)?;
+            print_val(cli.json, &st, format::format_auth_status);
+            Ok(())
+        }
+        AuthCmd::Enroll {
+            issuer,
+            account,
+            secret,
+            force,
+        } => {
+            let res: EnrollResult = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::AuthEnroll {
+                    issuer: issuer.clone(),
+                    account: account.clone(),
+                    secret_base32: secret.clone(),
+                    force: *force,
+                },
+            )?)?;
+            print_val(cli.json, &res, format::format_enroll);
+            Ok(())
+        }
+        AuthCmd::Verify { code } => {
+            let val: serde_json::Value = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::AuthVerify { code: code.clone() },
+            )?)?;
+            let ok = val["valid"].as_bool().unwrap_or(false);
+            if cli.json {
+                println!("{}", serde_json::to_string(&val).unwrap());
+            } else {
+                println!("valid={ok}");
+            }
+            if ok {
+                Ok(())
+            } else {
+                Err(WinCtlError::new(
+                    ErrorCode::ElevationMismatch,
+                    "invalid passkey code",
+                ))
+            }
+        }
+        AuthCmd::Unlock { code, ttl_secs } => {
+            let res: UnlockResult = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::AuthUnlock {
+                    code: code.clone(),
+                    ttl_secs: *ttl_secs,
+                },
+            )?)?;
+            print_val(cli.json, &res, format::format_unlock);
+            Ok(())
+        }
+        AuthCmd::Lock => {
+            let val: serde_json::Value = unwrap_data(exec_req(cli, pipe, Request::AuthLock)?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&val).unwrap());
+            } else {
+                println!("elevation lease locked");
+            }
+            Ok(())
+        }
+        AuthCmd::Revoke { code, force } => {
+            let val: serde_json::Value = unwrap_data(exec_req(
+                cli,
+                pipe,
+                Request::AuthRevoke {
+                    code: code.clone(),
+                    force: *force,
+                },
+            )?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&val).unwrap());
+            } else {
+                println!("passkey revoked");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn handle_elevate(cli: &Cli, pipe: &str, code: &str, args: &[String]) -> Result<(), WinCtlError> {
+    let _: UnlockResult = unwrap_data(exec_req(
+        cli,
+        pipe,
+        Request::AuthUnlock {
+            code: code.to_string(),
+            ttl_secs: 60,
+        },
+    )?)?;
+    let exe = std::env::current_exe()?;
+    let joined = args
+        .iter()
+        .map(|a| {
+            if a.contains(' ') {
+                format!("\"{a}\"")
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let verb = to_wide("runas");
+    let file_w = to_wide(&exe.to_string_lossy());
+    let params_w = to_wide(&joined);
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file_w.as_ptr()),
+            PCWSTR(params_w.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as isize) <= 32 {
+        return Err(WinCtlError::new(
+            ErrorCode::ElevationMismatch,
+            format!("ShellExecuteW(runas) declined or failed (code {})", hinst.0 as isize),
+        ));
+    }
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({ "elevated_launch": true, "args": args })
+        );
+    } else {
+        println!("launched elevated: winctl {joined}");
+    }
+    Ok(())
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn parse_u8_code(s: &str) -> Result<u8, WinCtlError> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u8::from_str_radix(hex, 16)
+            .map_err(|_| WinCtlError::invalid(format!("invalid hex VCP code '{s}'")))
+    } else {
+        t.parse::<u8>()
+            .map_err(|_| WinCtlError::invalid(format!("invalid VCP code '{s}'")))
     }
 }
 

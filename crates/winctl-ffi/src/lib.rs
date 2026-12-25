@@ -439,3 +439,113 @@ pub extern "C" fn winctl_watch_stop(stream: *mut WinctlStream) -> c_int {
     }
     0
 }
+
+#[no_mangle]
+pub extern "C" fn winctl_audio_volume(
+    ctx: *mut WinctlCtx,
+    level_pct: u32,
+    device_filter_utf8: *const c_char,
+    out_json_utf8: *mut *mut c_char,
+) -> c_int {
+    if ctx.is_null() {
+        return ErrorCode::InvalidInput.as_abi_status();
+    }
+    let ctx = unsafe { &*ctx };
+    exec_and_return(
+        ctx,
+        Request::AudioVolume {
+            level: level_pct,
+            device: cstr_opt(device_filter_utf8),
+            capture: false,
+        },
+        out_json_utf8,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn winctl_display_brightness(
+    ctx: *mut WinctlCtx,
+    display_index: u32,
+    level_pct: u32,
+    method_utf8: *const c_char,
+    out_json_utf8: *mut *mut c_char,
+) -> c_int {
+    if ctx.is_null() {
+        return ErrorCode::InvalidInput.as_abi_status();
+    }
+    let ctx = unsafe { &*ctx };
+    exec_and_return(
+        ctx,
+        Request::DisplayBrightness {
+            index: display_index,
+            level: level_pct,
+            method: cstr_opt(method_utf8).unwrap_or_else(|| "auto".to_string()),
+        },
+        out_json_utf8,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn winctl_wifi_status(
+    ctx: *mut WinctlCtx,
+    out_json_utf8: *mut *mut c_char,
+) -> c_int {
+    if ctx.is_null() {
+        return ErrorCode::InvalidInput.as_abi_status();
+    }
+    let ctx = unsafe { &*ctx };
+    exec_and_return(ctx, Request::WifiStatus, out_json_utf8)
+}
+
+#[no_mangle]
+pub extern "C" fn winctl_net_list(
+    ctx: *mut WinctlCtx,
+    include_loopback: c_int,
+    out_json_utf8: *mut *mut c_char,
+) -> c_int {
+    if ctx.is_null() {
+        return ErrorCode::InvalidInput.as_abi_status();
+    }
+    let ctx = unsafe { &*ctx };
+    exec_and_return(
+        ctx,
+        Request::NetList {
+            loopback: include_loopback != 0,
+        },
+        out_json_utf8,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn winctl_auth_unlock(
+    ctx: *mut WinctlCtx,
+    totp_code_utf8: *const c_char,
+    ttl_secs: u64,
+    out_json_utf8: *mut *mut c_char,
+) -> c_int {
+    if ctx.is_null() {
+        return ErrorCode::InvalidInput.as_abi_status();
+    }
+    let ctx = unsafe { &*ctx };
+    let Some(code) = cstr_opt(totp_code_utf8) else {
+        ctx.set_error("totp_code_utf8 is null or invalid UTF-8");
+        return ErrorCode::InvalidInput.as_abi_status();
+    };
+    exec_and_return(
+        ctx,
+        Request::AuthUnlock {
+            code,
+            ttl_secs: if ttl_secs == 0 { 300 } else { ttl_secs },
+        },
+        out_json_utf8,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn winctl_auth_lock(ctx: *mut WinctlCtx) -> c_int {
+    if ctx.is_null() {
+        return ErrorCode::InvalidInput.as_abi_status();
+    }
+    let ctx = unsafe { &*ctx };
+    exec_and_return(ctx, Request::AuthLock, ptr::null_mut())
+}

@@ -4,12 +4,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use crate::auth::AuthGuard;
 use crate::capture::capture_and_save;
 use crate::cdp::{
     CdpStore, cdp_click_ref, cdp_eval, cdp_navigate, cdp_snapshot, cdp_type_ref, discover_targets,
 };
 use crate::error::{ErrorCode, Result, WinCtlError};
 use crate::events::{EventStreamHandle, probe_winevent_health};
+use crate::hardware;
 use crate::input::{
     background_click, background_scroll, foreground_click, foreground_drag, foreground_key_chord,
     foreground_scroll, foreground_type_unicode,
@@ -19,6 +21,7 @@ use crate::protocol::{
     ActionResult, BatchResult, BatchStepResult, DoctorReport, EventKind, InputMode, MouseButton,
     Request, Response, Snapshot, WaitResult, WatchOptions, WindowTarget,
 };
+use crate::registry;
 use crate::uia::UiaWorker;
 use crate::win32::{
     check_elevation_compat, close_window, current_process_elevated, focus_window,
@@ -30,6 +33,7 @@ pub const ABI_VERSION: u32 = 1;
 pub struct Engine {
     uia: UiaWorker,
     cdp: Mutex<CdpStore>,
+    auth: AuthGuard,
     dpi_aware: bool,
     role: String,
 }
@@ -41,6 +45,7 @@ impl Engine {
         Ok(Self {
             uia,
             cdp: Mutex::new(CdpStore::default()),
+            auth: AuthGuard::new(),
             dpi_aware,
             role: role.into(),
         })
@@ -121,7 +126,12 @@ impl Engine {
             Request::Shutdown => Ok(json!({ "shutdown": true })),
             Request::Windows { all } => Ok(serde_json::to_value(list_windows(all)).unwrap()),
             Request::CdpTargets { ports } => {
-                Ok(serde_json::to_value(discover_targets(&ports)).unwrap())
+                let effective = if ports.is_empty() {
+                    registry::registered_cdp_ports()
+                } else {
+                    ports
+                };
+                Ok(serde_json::to_value(discover_targets(&effective)).unwrap())
             }
             Request::Focus { target } => Ok(serde_json::to_value(focus_window(&target)?).unwrap()),
             Request::Close { target } => Ok(serde_json::to_value(close_window(&target)?).unwrap()),
@@ -255,6 +265,151 @@ impl Engine {
             } => {
                 let res = self.do_batch(steps, continue_on_error);
                 Ok(serde_json::to_value(res).unwrap())
+            }
+            /* --- Native Hardware / Firmware --- */
+            Request::AudioList { capture } => {
+                Ok(serde_json::to_value(hardware::audio_list(capture)?).unwrap())
+            }
+            Request::AudioVolume {
+                level,
+                device,
+                capture,
+            } => Ok(
+                serde_json::to_value(hardware::audio_set_volume(level, device.as_deref(), capture)?)
+                    .unwrap(),
+            ),
+            Request::AudioMute {
+                mode,
+                device,
+                capture,
+            } => Ok(
+                serde_json::to_value(hardware::audio_set_mute(&mode, device.as_deref(), capture)?)
+                    .unwrap(),
+            ),
+            Request::DisplayList => Ok(serde_json::to_value(hardware::display_list()).unwrap()),
+            Request::DisplayBrightness {
+                index,
+                level,
+                method,
+            } => Ok(serde_json::to_value(hardware::display_set_brightness(
+                index, level, &method,
+            )?)
+            .unwrap()),
+            Request::DisplayVcpGet { index, code } => {
+                Ok(serde_json::to_value(hardware::display_vcp_get(index, code)?).unwrap())
+            }
+            Request::DisplayVcpSet {
+                index,
+                code,
+                value,
+                passkey,
+            } => {
+                self.auth
+                    .require_authorized("display_vcp_set", passkey.as_deref())?;
+                Ok(serde_json::to_value(hardware::display_vcp_set(index, code, value)?).unwrap())
+            }
+            Request::WifiStatus => Ok(serde_json::to_value(hardware::wifi_status()).unwrap()),
+            Request::WifiNetworks { scan } => {
+                Ok(serde_json::to_value(hardware::wifi_networks(scan)).unwrap())
+            }
+            Request::WifiConnect { profile, passkey } => {
+                self.auth
+                    .require_authorized("wifi_connect", passkey.as_deref())?;
+                hardware::wifi_connect(&profile)?;
+                Ok(json!({ "connected": profile }))
+            }
+            Request::WifiDisconnect { passkey } => {
+                self.auth
+                    .require_authorized("wifi_disconnect", passkey.as_deref())?;
+                hardware::wifi_disconnect()?;
+                Ok(json!({ "disconnected": true }))
+            }
+            Request::WifiRadio { enable, passkey } => {
+                self.auth
+                    .require_authorized("wifi_radio", passkey.as_deref())?;
+                hardware::wifi_set_radio(enable)?;
+                Ok(json!({ "radio_on": enable }))
+            }
+            Request::NetList { loopback } => {
+                Ok(serde_json::to_value(hardware::net_list(loopback)).unwrap())
+            }
+            Request::NetSetState {
+                adapter,
+                enable,
+                passkey,
+            } => {
+                self.auth
+                    .require_authorized("net_set_state", passkey.as_deref())?;
+                let matched = hardware::net_set_state(&adapter, enable)?;
+                Ok(json!({ "adapter": matched, "enabled": enable }))
+            }
+            /* --- Registry --- */
+            Request::RegistryAdd { entry } => {
+                Ok(serde_json::to_value(registry::register_entry(entry)?).unwrap())
+            }
+            Request::RegistryRemove { name } => {
+                Ok(serde_json::to_value(registry::remove_entry(&name)?).unwrap())
+            }
+            Request::RegistryGet { name } => {
+                Ok(serde_json::to_value(registry::get_entry(&name)?).unwrap())
+            }
+            Request::RegistryList { kind, tag } => {
+                Ok(serde_json::to_value(registry::list_entries(kind, tag.as_deref())?).unwrap())
+            }
+            Request::RegistryDefaultProxy { name } => {
+                let cur = registry::set_default_proxy(name.as_deref())?;
+                Ok(json!({ "default_proxy": cur }))
+            }
+            Request::RegistryExport {
+                out,
+                include_secrets,
+            } => {
+                let p = out.as_deref().map(std::path::Path::new);
+                Ok(serde_json::to_value(registry::export_registry(p, include_secrets)?).unwrap())
+            }
+            Request::RegistryImport { json, replace } => {
+                Ok(serde_json::to_value(registry::import_registry_json(&json, replace)?).unwrap())
+            }
+            Request::RegistryRun {
+                name,
+                args,
+                passkey,
+            } => {
+                let entry = registry::get_entry(&name)?;
+                if entry.requires_elevation {
+                    self.auth
+                        .require_authorized(&format!("registry_run:{name}"), passkey.as_deref())?;
+                }
+                Ok(serde_json::to_value(registry::run_registered_entry(&name, &args)?).unwrap())
+            }
+            /* --- Passkey Auth --- */
+            Request::AuthStatus => Ok(serde_json::to_value(self.auth.status()).unwrap()),
+            Request::AuthEnroll {
+                issuer,
+                account,
+                secret_base32,
+                force,
+            } => {
+                let res = match secret_base32 {
+                    Some(sec) => self.auth.enroll_secret(&issuer, &account, &sec, force)?,
+                    None => self.auth.enroll(&issuer, &account, force)?,
+                };
+                Ok(serde_json::to_value(res).unwrap())
+            }
+            Request::AuthVerify { code } => {
+                let valid = self.auth.verify_code(&code, false)?;
+                Ok(json!({ "valid": valid }))
+            }
+            Request::AuthUnlock { code, ttl_secs } => {
+                Ok(serde_json::to_value(self.auth.unlock(&code, ttl_secs)?).unwrap())
+            }
+            Request::AuthLock => {
+                self.auth.lock();
+                Ok(json!({ "unlocked": false }))
+            }
+            Request::AuthRevoke { code, force } => {
+                self.auth.revoke(code.as_deref(), force)?;
+                Ok(json!({ "revoked": true }))
             }
         }
     }
@@ -698,5 +853,33 @@ pub fn request_op_name(req: &Request) -> &'static str {
         Request::Wait { .. } => "wait",
         Request::Watch { .. } => "watch",
         Request::Batch { .. } => "batch",
+        Request::AudioList { .. } => "audio_list",
+        Request::AudioVolume { .. } => "audio_volume",
+        Request::AudioMute { .. } => "audio_mute",
+        Request::DisplayList => "display_list",
+        Request::DisplayBrightness { .. } => "display_brightness",
+        Request::DisplayVcpGet { .. } => "display_vcp_get",
+        Request::DisplayVcpSet { .. } => "display_vcp_set",
+        Request::WifiStatus => "wifi_status",
+        Request::WifiNetworks { .. } => "wifi_networks",
+        Request::WifiConnect { .. } => "wifi_connect",
+        Request::WifiDisconnect { .. } => "wifi_disconnect",
+        Request::WifiRadio { .. } => "wifi_radio",
+        Request::NetList { .. } => "net_list",
+        Request::NetSetState { .. } => "net_set_state",
+        Request::RegistryAdd { .. } => "registry_add",
+        Request::RegistryRemove { .. } => "registry_remove",
+        Request::RegistryGet { .. } => "registry_get",
+        Request::RegistryList { .. } => "registry_list",
+        Request::RegistryDefaultProxy { .. } => "registry_default_proxy",
+        Request::RegistryExport { .. } => "registry_export",
+        Request::RegistryImport { .. } => "registry_import",
+        Request::RegistryRun { .. } => "registry_run",
+        Request::AuthStatus => "auth_status",
+        Request::AuthEnroll { .. } => "auth_enroll",
+        Request::AuthVerify { .. } => "auth_verify",
+        Request::AuthUnlock { .. } => "auth_unlock",
+        Request::AuthLock => "auth_lock",
+        Request::AuthRevoke { .. } => "auth_revoke",
     }
 }

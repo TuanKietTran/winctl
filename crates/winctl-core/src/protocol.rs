@@ -497,6 +497,140 @@ pub enum Request {
         #[serde(default)]
         continue_on_error: bool,
     },
+    /* --- Native Hardware / Firmware --- */
+    AudioList {
+        #[serde(default)]
+        capture: bool,
+    },
+    AudioVolume {
+        level: u32,
+        #[serde(default)]
+        device: Option<String>,
+        #[serde(default)]
+        capture: bool,
+    },
+    AudioMute {
+        mode: String,
+        #[serde(default)]
+        device: Option<String>,
+        #[serde(default)]
+        capture: bool,
+    },
+    DisplayList,
+    DisplayBrightness {
+        #[serde(default)]
+        index: u32,
+        level: u32,
+        #[serde(default)]
+        method: String,
+    },
+    DisplayVcpGet {
+        #[serde(default)]
+        index: u32,
+        code: u8,
+    },
+    DisplayVcpSet {
+        #[serde(default)]
+        index: u32,
+        code: u8,
+        value: u32,
+        #[serde(default)]
+        passkey: Option<String>,
+    },
+    WifiStatus,
+    WifiNetworks {
+        #[serde(default)]
+        scan: bool,
+    },
+    WifiConnect {
+        profile: String,
+        #[serde(default)]
+        passkey: Option<String>,
+    },
+    WifiDisconnect {
+        #[serde(default)]
+        passkey: Option<String>,
+    },
+    WifiRadio {
+        enable: bool,
+        #[serde(default)]
+        passkey: Option<String>,
+    },
+    NetList {
+        #[serde(default)]
+        loopback: bool,
+    },
+    NetSetState {
+        adapter: String,
+        enable: bool,
+        #[serde(default)]
+        passkey: Option<String>,
+    },
+    /* --- Extensible Registry (Services, Proxies, Tools, CDP) --- */
+    RegistryAdd {
+        entry: crate::registry::RegistryEntry,
+    },
+    RegistryRemove {
+        name: String,
+    },
+    RegistryGet {
+        name: String,
+    },
+    RegistryList {
+        #[serde(default)]
+        kind: Option<crate::registry::EntryKind>,
+        #[serde(default)]
+        tag: Option<String>,
+    },
+    RegistryDefaultProxy {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    RegistryExport {
+        #[serde(default)]
+        out: Option<String>,
+        #[serde(default)]
+        include_secrets: bool,
+    },
+    RegistryImport {
+        json: String,
+        #[serde(default)]
+        replace: bool,
+    },
+    RegistryRun {
+        name: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        passkey: Option<String>,
+    },
+    /* --- Controller Passkey Auth & Elevation Gate --- */
+    AuthStatus,
+    AuthEnroll {
+        #[serde(default)]
+        issuer: String,
+        #[serde(default)]
+        account: String,
+        #[serde(default)]
+        secret_base32: Option<String>,
+        #[serde(default)]
+        force: bool,
+    },
+    AuthVerify {
+        code: String,
+    },
+    AuthUnlock {
+        code: String,
+        #[serde(default = "default_lease_secs")]
+        ttl_secs: u64,
+    },
+    AuthLock,
+    AuthRevoke {
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -546,4 +680,7 @@ fn default_drag_ms() -> u64 {
 }
 fn default_timeout_ms() -> u64 {
     5000
+}
+fn default_lease_secs() -> u64 {
+    300
 }

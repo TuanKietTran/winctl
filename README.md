@@ -1,12 +1,14 @@
 # winctl
 
-Native Windows desktop and browser control engine in Rust and C11.
+Native Windows desktop, browser, and hardware control engine in Rust and C11.
 
-- **Zero runtime dependencies**: compiled Rust core (`windows-rs`) + C11 WinEvent hook pump (`winevent_pump.c`) + C11 shared/static ABI (`winctl.h`).
+- **Zero runtime dependencies**: compiled Rust core (`windows-rs`) + C11 native hooks/hardware (`winevent_pump.c`, `hw_native.c`) + C11 shared/static ABI (`winctl.h`).
 - **Fast accessibility trees**: single-call bulk UIA caching (`IUIAutomationCacheRequest` + `TreeScope_Subtree`) on a dedicated MTA thread, plus direct loopback CDP over WebSocket for Chromium/Electron apps.
-- **3-tier actions**: headless UIA patterns (`Invoke`/`Value`/`Toggle`/`Select`/`Scroll`) -> targeted `PostMessageW` -> DPI-aware focus-guarded `SendInput`.
+- **3-tier actions**: headless UIA patterns (`Toggle`/`Invoke`/`Value`/`Select`/`Scroll`) -> targeted `PostMessageW` -> DPI-aware focus-guarded `SendInput`.
 - **Event-based streaming**: native `SetWinEventHook`, luminance-gated visual frame deltas, and CDP events streamed over Named Pipe NDJSON or C callbacks.
-- **Background capture**: `PrintWindow(PW_RENDERFULLCONTENT)` with blank detection, downscaling, and built-in Set-of-Mark (`--som`) overlays.
+- **Native hardware/firmware**: WASAPI Core Audio (`MMDeviceEnumerator`/`IAudioEndpointVolume`), DDC/CI monitor brightness (`dxva2.dll`) + `\\.\LCD` IOCTL + GPU gamma LUT, native Wi-Fi (`wlanapi.dll`), and Ethernet/NICs (`iphlpapi.dll` + `setupapi.dll`).
+- **Extensible registry**: register, store, run, import, and export services, proxies, custom tools, and CDP endpoints (`%LOCALAPPDATA%\winctl\registry.json`, zero hardcoded tooling).
+- **Controller passkey elevation gate**: RFC 6238 TOTP secret sealed with Windows DPAPI (`CryptProtectData`), standard `otpauth://` URI for any third-party authenticator, replay/lockout guards, time-bounded leases, and `elevate` (`runas`).
 
 ## Layout
 
@@ -64,6 +66,34 @@ winctl watch --title "Notepad" --events foreground,title,value --frame-ms 200 --
 winctl daemon status
 winctl daemon stop
 winctl logs --tail 30
+
+# Native hardware / firmware
+winctl audio list --capture
+winctl audio volume 75
+winctl audio mute toggle
+winctl display list
+winctl display brightness 80          # auto: DDC/CI -> \\.\LCD -> GPU gamma LUT
+winctl display vcp-get 0x10
+winctl wifi status
+winctl wifi networks --scan
+winctl net list
+winctl net enable Ethernet --passkey 123456
+
+# Extensible registry (services, proxies, tools, CDP)
+winctl registry add --name corp-proxy --kind proxy --url http://127.0.0.1:8080 --no-proxy localhost,127.0.0.1
+winctl registry default-proxy corp-proxy
+winctl registry add --name my-tool --kind tool --command pwsh --args -NoProfile,-Command --tags dev --requires-elevation
+winctl registry list
+winctl registry export -o registry.backup.json
+winctl registry import -f registry.backup.json
+winctl registry run my-tool --passkey 123456 -- "Get-Date"
+
+# Passkey elevation gate (RFC 6238 TOTP, third-party authenticator compatible, DPAPI sealed)
+winctl auth enroll --issuer winctl --account admin   # prints Base32 + otpauth:// URI
+winctl auth unlock --code 123456 --ttl-secs 300
+winctl auth status
+winctl auth lock
+winctl elevate --code 123456 -- net enable Ethernet
 ```
 
 ## C ABI
