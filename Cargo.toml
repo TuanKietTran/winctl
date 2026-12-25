@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/winctl-core",
+    "crates/winctl-ffi",
+    "crates/winctl-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/TuanKietTran/winctl"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 1

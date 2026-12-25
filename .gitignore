@@ -1,0 +1,8 @@
+/target
+Cargo.lock
+*.png
+*.log
+*.jsonl
+*.obj
+*.pdb
+.env

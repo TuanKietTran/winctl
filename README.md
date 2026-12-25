@@ -1,0 +1,102 @@
+# winctl
+
+Native Windows desktop and browser control engine in Rust and C11.
+
+- **Zero runtime dependencies**: compiled Rust core (`windows-rs`) + C11 WinEvent hook pump (`winevent_pump.c`) + C11 shared/static ABI (`winctl.h`).
+- **Fast accessibility trees**: single-call bulk UIA caching (`IUIAutomationCacheRequest` + `TreeScope_Subtree`) on a dedicated MTA thread, plus direct loopback CDP over WebSocket for Chromium/Electron apps.
+- **3-tier actions**: headless UIA patterns (`Invoke`/`Value`/`Toggle`/`Select`/`Scroll`) -> targeted `PostMessageW` -> DPI-aware focus-guarded `SendInput`.
+- **Event-based streaming**: native `SetWinEventHook`, luminance-gated visual frame deltas, and CDP events streamed over Named Pipe NDJSON or C callbacks.
+- **Background capture**: `PrintWindow(PW_RENDERFULLCONTENT)` with blank detection, downscaling, and built-in Set-of-Mark (`--som`) overlays.
+
+## Layout
+
+```text
+include/winctl.h           Stable C11 ABI header (v1)
+c/test_abi.c               C11 ABI integration test
+crates/winctl-core/        Rust engine + c/winevent_pump.c
+crates/winctl-ffi/         cdylib + staticlib (winctl_ffi.dll / .lib)
+crates/winctl-cli/         winctl.exe CLI + named-pipe streaming daemon
+scripts/test-all.ps1       Full Rust + C ABI test runner
+```
+
+## Build
+
+```powershell
+cargo build --release --workspace
+```
+
+Outputs:
+- `target\release\winctl.exe`
+- `target\release\winctl_ffi.dll` and `target\release\winctl_ffi.dll.lib`
+
+## CLI
+
+Every command accepts `--json`, `--no-daemon`, and `--pipe <name>`. The background named-pipe daemon auto-starts on demand and exits after `--idle-secs` (default `300`).
+
+```powershell
+# Health, windows, CDP discovery
+winctl doctor
+winctl windows
+winctl cdp-targets --ports 9222,9229
+
+# Accessibility snapshot (UIA or direct CDP) with short refs and diffs
+winctl snapshot --title "Notepad"
+winctl snapshot --title "Notepad" --diff
+winctl snapshot --cdp 9222
+
+# Actions (headless UIA / CDP by default; --mode background|foreground; --focus)
+winctl click e4
+winctl type e3 -t "hello" --clear
+winctl key ctrl+s --title "Notepad" --focus
+winctl scroll e2 --dy -240
+
+# Background screenshot + Set-of-Mark boxes
+winctl shot --title "Notepad" --som -o out.png
+
+# Event-driven wait and live NDJSON event streaming
+winctl wait --title "Notepad" --text "Saved" --timeout-ms 5000
+winctl watch --title "Notepad" --events foreground,title,value --frame-ms 200 --json
+
+# Single round-trip batch (JSON array or JSONL on stdin)
+'{"op":"ping"}','{"op":"windows"}' | winctl batch --json
+
+# Daemon and audit logs
+winctl daemon status
+winctl daemon stop
+winctl logs --tail 30
+```
+
+## C ABI
+
+Link against `winctl_ffi.dll.lib` (or static `winctl_ffi.lib`) and include `include/winctl.h`:
+
+```c
+#define WINCTL_SHARED
+#include "winctl.h"
+
+winctl_ctx_t* ctx = winctl_create();
+char* json = NULL;
+if (winctl_windows(ctx, 0, &json) == WINCTL_OK) {
+    puts(json);
+    winctl_string_free(json);
+}
+winctl_destroy(ctx);
+```
+
+Streaming callback:
+
+```c
+winctl_watch_opts_t opts = {0};
+opts.debounce_ms = 20;
+winctl_stream_t* s = winctl_watch_start(ctx, &opts, my_callback, user_data);
+/* ... */
+winctl_watch_stop(s);
+```
+
+## Tests & Logs
+
+```powershell
+pwsh -File scripts\test-all.ps1
+```
+
+Structured JSONL audit logs are written to `%LOCALAPPDATA%\winctl\logs\winctl.jsonl` (override with `WINCTL_LOG_DIR`, stderr tracing with `WINCTL_LOG=debug` or `-v`).
